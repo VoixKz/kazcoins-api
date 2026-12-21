@@ -1,0 +1,2 @@
+playwright>=1.40
+certifi>=2023.1
