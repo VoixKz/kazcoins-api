@@ -16,6 +16,8 @@ from kazbot.osutil import home
 from .settings import Settings
 
 SNIPER = Path(__file__).resolve().parent.parent / "sniper.py"
+FROZEN = bool(getattr(sys, "frozen", False))    # собрано в один файл программы
+START_WAIT_S = 90 if FROZEN else 20             # собранная программа сначала распаковывается
 OVER = ("stopped", "finished", "error")
 STOP_WAIT_S = 10
 STOP_WAIT_ADDING_S = 90      # монета как раз добавляется, даём узнать, чем кончится
@@ -133,12 +135,16 @@ class BotProc:
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
         kw = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
               if sys.platform.startswith("win") else {"start_new_session": True})
+        program, folder = [sys.executable, str(SNIPER)], SNIPER.parent
+        if FROZEN:
+            # Бот распаковывает себя отдельно, поэтому переживёт закрытие пульта.
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+            program, folder = [sys.executable, "--bot"], home()
         with open(home() / "bot-output.log", "w", encoding="utf-8") as out:
             child = subprocess.Popen(
-                [sys.executable, str(SNIPER), "--serve",
-                 f"--profile={s.profile_path()}", f"--channel={s.channel}"],
-                stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env, cwd=SNIPER.parent, **kw)
-        end = time.time() + 20
+                [*program, "--serve", f"--profile={s.profile_path()}", f"--channel={s.channel}"],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env, cwd=folder, **kw)
+        end = time.time() + START_WAIT_S
         while time.time() < end:
             client = LinkClient.find()
             if client:

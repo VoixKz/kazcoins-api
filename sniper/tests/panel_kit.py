@@ -11,6 +11,7 @@ from pathlib import Path
 from kazbot.link import LinkClient
 
 PULT = Path(__file__).resolve().parent.parent / "pult.py"
+EXE = os.environ.get("KAZCOINS_EXE")        # проверяем собранную программу, а не исходники
 
 
 class PanelProc:
@@ -31,9 +32,10 @@ class PanelProc:
             port = s.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}/"
         self.out = open(self.home / "pult.log", "a")
-        self.proc = subprocess.Popen([sys.executable, str(PULT), "--web", "--no-show", "--port", str(port)],
+        program = [EXE] if EXE else [sys.executable, str(PULT)]
+        self.proc = subprocess.Popen([*program, "--web", "--no-show", "--port", str(port)],
                                      env=self.env, stdout=self.out, stderr=self.out)
-        end = time.time() + 20
+        end = time.time() + (90 if EXE else 20)
         while time.time() < end:
             with socket.socket() as s:
                 if s.connect_ex(("127.0.0.1", port)) == 0:
@@ -43,6 +45,10 @@ class PanelProc:
 
     def stop(self):
         if self.proc:
+            if EXE:                         # пульт работает дочерним процессом распаковщика
+                import psutil
+                for child in psutil.Process(self.proc.pid).children():
+                    child.kill()
             self.proc.send_signal(signal.SIGTERM)
             self.proc.wait(10)
             self.proc = None

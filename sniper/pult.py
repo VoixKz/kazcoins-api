@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import socket
 import sys
 
+FROZEN = bool(getattr(sys, "frozen", False))    # собрано в один файл программы
 
 WORDS = {"global.ok": "Закрыть", "global.cancel": "Отмена", "global.quit": "Закрыть"}
 
@@ -23,6 +25,9 @@ def main():
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--no-show", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if FROZEN and sys.platform.startswith("win"):
+        args.web = True
+        print("Открываю пульт в браузере. Это окно не закрывайте, пока он работает.", flush=True)
 
     from nicegui import app, ui
 
@@ -40,6 +45,28 @@ def main():
     ui.run(native=True, window_size=(1180, 820), **common)
 
 
+def frozen_main() -> int:
+    """Собранная программа одна на всё: без слов это пульт, с --bot бот."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    if sys.argv[1:2] == ["--bot"]:
+        del sys.argv[1]
+        import sniper
+        return sniper.main()
+    try:
+        main()
+        return 0
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        input("Пульт закрылся с ошибкой. Сделайте снимок этого окна и отправьте автору. Нажмите Enter")
+        return 1
+
+
+if FROZEN and __name__ == "__main__":
+    multiprocessing.freeze_support()
+    sys.exit(frozen_main())
 if __name__ in {"__main__", "__mp_main__"}:
     if sys.version_info < (3, 11):
         sys.exit("Пульту нужен Python 3.11 или новее")

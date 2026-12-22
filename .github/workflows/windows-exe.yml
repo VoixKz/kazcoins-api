@@ -1,0 +1,46 @@
+# Собирает kazcoins-sniper.exe на Windows, проверяет его на учебном магазине и кладёт в Releases.
+# Запуск вручную: Actions -> windows-exe -> Run workflow.
+name: windows-exe
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: sniper
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip, cache-dependency-path: "sniper/requirements*.txt"}
+      - run: python -m pip install -q -r requirements.txt "nicegui>=4.2,<5" pytest pytest-xdist
+      - run: python -m pytest -q -n 3
+
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions: {contents: write}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip, cache-dependency-path: "sniper/requirements*.txt"}
+      - run: python -m pip install -q -r requirements.txt "nicegui>=4.2,<5" pyinstaller pytest psutil
+      - name: build
+        run: >
+          pyinstaller --onefile --noconfirm --log-level WARN --name kazcoins-sniper
+          --collect-all nicegui --add-data "panel/style.css;panel" pult.py
+      - name: panel tests against the exe
+        shell: bash
+        run: KAZCOINS_EXE="$(cygpath -w "$PWD/dist/kazcoins-sniper.exe")" python -m pytest -q -x tests/test_panel.py
+      - uses: actions/upload-artifact@v4
+        with: {name: kazcoins-sniper, path: sniper/dist/kazcoins-sniper.exe}
+      - name: release
+        shell: bash
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: >
+          gh release create "windows-${{ github.run_number }}" dist/kazcoins-sniper.exe
+          --target "$GITHUB_SHA" --title "kazcoins sniper для Windows, сборка ${{ github.run_number }}"
+          --notes "Скачайте kazcoins-sniper.exe и запустите. Нужен только Google Chrome, Python не нужен."
