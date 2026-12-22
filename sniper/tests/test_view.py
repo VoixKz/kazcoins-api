@@ -1,5 +1,6 @@
 """Тексты и циферблат пульта, без окна и без Chrome."""
 
+import json
 from datetime import datetime, timedelta
 
 import pytest
@@ -105,9 +106,25 @@ def test_saved_log_hides_the_user(monkeypatch, tmp_path):
     monkeypatch.setattr(report.Path, "home", lambda: report.Path("/Users/aigerim"))
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs" / "2026-12-22.log").write_text("профиль: /Users/aigerim/kazcoins-profile\nAigerim\n", encoding="utf-8")
+    if report.os.name == "nt":
+        monkeypatch.setattr(report, "redact", lambda t, real=report.redact: real(t.replace("/Users/aigerim", str(report.Path.home()))))
     text = report.build(Settings(profile="/Users/aigerim/p"))
     assert "aigerim" not in text.lower()
     assert "~/kazcoins-profile" in text and '"profile": "~/p"' in text
+
+
+def test_saved_log_hides_a_windows_folder(monkeypatch):
+    """Папка может называться не так, как пользователь, а в настройках черты в пути двойные."""
+    class Home:
+        name = "aiger"
+        def __str__(self):
+            return "C:\\Users\\aiger"
+    monkeypatch.setattr(report.Path, "home", Home)
+    monkeypatch.setattr(report.getpass, "getuser", lambda: "Aigerim K")
+    raw = json.dumps({"profile": "C:\\Users\\aiger\\p"}) + " c:\\users\\aiger\\kazcoins-profile Aigerim K"
+    text = report.redact(raw)
+    assert "aiger" not in text.lower() and "Users" not in text
+    assert text.count("~") == 2
 
 
 def test_cart_total_warns_about_several_orders():

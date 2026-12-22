@@ -147,6 +147,8 @@ def dry_run(args) -> int:
 
 
 def main() -> int:
+    if sys.stdout is not None and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")      # вывод в файл на Windows
     args = parse_args()
     if args.dry_run:
         return dry_run(args)

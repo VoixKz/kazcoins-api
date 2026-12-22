@@ -1,7 +1,6 @@
 """Настоящий бот отдельным процессом на учебном магазине."""
 
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -9,6 +8,7 @@ import time
 import pytest
 
 from kazbot.link import LinkClient
+from kazbot.osutil import find_browser
 from panel.botproc import SNIPER, BotProc
 from panel.settings import Settings
 
@@ -60,7 +60,7 @@ def test_login_start_reattach_stop(env, shop):
 
 def test_browser_missing(env):
     env.channel = "msedge"
-    if shutil.which("true") and os.path.exists("/Applications/Microsoft Edge.app"):
+    if find_browser("msedge"):
         pytest.skip("Edge установлен")
     bot = BotProc()
     bot.login(env)
@@ -77,6 +77,6 @@ def test_killed_bot_is_reported(env):
 
 def test_dry_run_without_chrome(env, shop):
     shop.add_coin(1).add_coin(2, quantity=0)
-    r = subprocess.run([sys.executable, str(SNIPER), "--dry-run"], capture_output=True, text=True, timeout=20)
+    r = subprocess.run([sys.executable, str(SNIPER), "--dry-run"], capture_output=True, encoding="utf-8", timeout=20)
     assert r.returncode == 0
     assert "добавил бы #1" in r.stdout and "пропустил бы #2" in r.stdout and "нет в наличии" in r.stdout

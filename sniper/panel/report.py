@@ -19,9 +19,14 @@ from .settings import Settings
 
 def redact(text: str) -> str:
     """Убирает имя пользователя и путь к его папке."""
-    text = text.replace(str(Path.home()), "~")
-    user = getpass.getuser()
-    return re.sub(re.escape(user), "<имя>", text, flags=re.I) if len(user) > 2 else text
+    folder = str(Path.home())
+    # В настройках путь Windows записан с двойными чертами.
+    for path in (folder.replace("\\", "\\\\"), folder):
+        text = re.sub(re.escape(path), "~", text, flags=re.I)
+    for name in {getpass.getuser(), Path.home().name}:      # на Windows они бывают разными
+        if len(name) > 2:
+            text = re.sub(re.escape(name), "<имя>", text, flags=re.I)
+    return text
 
 
 def _tail(path: Path, lines: int) -> str:
