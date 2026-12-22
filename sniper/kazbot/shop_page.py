@@ -11,7 +11,7 @@ from typing import Callable
 
 from . import api
 from .osutil import log, notify
-from .plan import find_branch
+from .plan import city, find_branch
 from .schedule import ALMATY
 
 BUTTON_WAIT_S = 8
@@ -401,7 +401,7 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
     if not chosen:
         escape()
         only = branch or (places[0] if places and any(r["plus"] for r in rows) else None)
-        return AddResult("retry", branch=only, reason=f"нет в филиале «{only}»" if only else
+        return AddResult("retry", branch=only, reason=f"нет в филиале «{city(only)}»" if only else
                          "ни в одном филиале нет монеты")
 
     parts: list[tuple[str, int]] = []

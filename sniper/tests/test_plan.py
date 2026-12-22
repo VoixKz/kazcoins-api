@@ -6,7 +6,7 @@ import random
 import pytest
 
 from kazbot import api
-from kazbot.plan import arrange, find_branch, make, usual_limit
+from kazbot.plan import arrange, city, find_branch, make, usual_limit
 
 
 def coin(id, price=1000, quantity=99, **kw):
@@ -43,7 +43,7 @@ def test_one_of_each_takes_the_branch_with_most_kinds():
     stock = {1: {"Astana": 90}, 2: {"Almaty": 1}, 3: {"Almaty": 1}}
     p = make(coins, "new", 50, False, "best", stock=stock)
     assert p.branches == ["Almaty"] and got(p) == {2: 1, 3: 1}
-    assert p.left == {1: "нет в филиале «Almaty»"}
+    assert p.left == {1: "нет в филиале «Алматы»"}
 
 
 def test_many_tops_up_from_other_branches():
@@ -168,3 +168,22 @@ def test_same_branch_under_another_name(name, among, same):
 ])
 def test_stock_answer(data, expect):
     assert api.read_branches(data) == expect
+
+
+@pytest.mark.parametrize("name, ru", [
+    ("Akmola branch (Kokshetau)", "Кокшетау"), ("Central branch (Astana)", "Астана"), ("Pavlodar branch", "Павлодар"),
+    ("Branch in Zhetysu region (Taldykorgan)", "Талдыкорган"), ("New branch", "New branch"), ("", ""),
+])
+def test_city(name, ru):
+    assert city(name) == ru
+
+
+def test_exactly_what_was_asked():
+    silver = dict(material_type={"name": "Silver"})
+    coins = [coin(1, quantity=1, **silver), coin(2, quantity=1, **silver), coin(3, quantity=1), coin(4, quantity=2)]
+    asks = {1: 1, 2: 0, 3: 7, 4: 5}
+    plan = make(coins, "new", 4, False, "one", asks=asks)
+    assert got(plan) == {1: 1, 2: 2, 3: 7, 4: 2}            # 0 = до лимита, больше остатка не бывает
+    assert got(make(coins, "new", 4, False, "one", limits={3: 5, 1: 0}, asks=asks)) == {2: 2, 3: 5, 4: 2}
+    assert got(make(coins, "new", 4, True, "best", asks={1: 1, 3: 4},
+                    stock={1: {"A": 1, "B": 0}, 3: {"A": 1, "B": 1}, 2: {"A": 0}, 4: {"A": 0}})) == {1: 1, 3: 4}

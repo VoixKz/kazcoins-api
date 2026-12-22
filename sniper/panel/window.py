@@ -2,11 +2,48 @@
 
 from __future__ import annotations
 
+import sys
 import threading
+import webbrowser
 
 from kazbot.link import LinkClient
 
 OVER = ("stopped", "finished", "error")
+WINDOWS = sys.platform.startswith("win")
+# В Windows 11 и обновлённой Windows 10 этот компонент уже есть. Без него окно было бы пустым.
+WEBVIEW2 = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+WEBVIEW2_PAGE = "https://developer.microsoft.com/microsoft-edge/webview2/"
+
+
+def say(text: str, ask: bool = False) -> bool:
+    """Системное сообщение Windows, когда своего окна ещё нет. True, если нажали «Да»."""
+    import ctypes
+    kind = 0x04 | 0x20 if ask else 0x10                 # Да и Нет с вопросом или ошибка
+    return ctypes.windll.user32.MessageBoxW(None, text, "kazcoins sniper", kind | 0x10000) == 6
+
+
+def has_webview2() -> bool:
+    import winreg
+    for root, folder in ((winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\"),
+                         (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\"), (winreg.HKEY_CURRENT_USER, "SOFTWARE\\")):
+        try:
+            with winreg.OpenKey(root, folder + WEBVIEW2) as key:
+                if winreg.QueryValueEx(key, "pv")[0] not in ("", "0.0.0.0"):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def can_open() -> bool:
+    """Есть ли всё для окна. Если нет, говорит, что поставить."""
+    if not WINDOWS or has_webview2():
+        return True
+    if say("Для окна программы нужен бесплатный компонент Microsoft WebView2, на этом компьютере его нет.\n\n"
+           "Открыть страницу Microsoft, чтобы скачать его? Нужен «Evergreen Bootstrapper». "
+           "После установки откройте программу снова.", ask=True):
+        webbrowser.open(WEBVIEW2_PAGE)
+    return False
 
 
 def close_question(st: dict | None) -> str | None:

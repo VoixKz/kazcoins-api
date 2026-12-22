@@ -32,7 +32,6 @@ def add(browser, shop, monkeypatch):
 def test_api_reads_fake_shop(shop):
     shop.add_coin(1)
     assert [c["id"] for c in api.catalogue()] == [1]
-    assert api.cities() == ["Almaty", "Astana"]
     assert api.diagnose() == "ok"
 
 
@@ -62,7 +61,7 @@ def test_named_branch(shop, add):
     assert add(shop.coins[0], branch="almaty").branch == "Almaty branch"
     shop.cart.clear()
     r = add(shop.coins[0], branch="Shymkent")
-    assert r.status == "retry" and "Shymkent" in r.reason
+    assert r.status == "retry" and "Шымкент" in r.reason
 
 
 def test_up_to_limit(shop, add):

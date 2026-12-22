@@ -36,11 +36,21 @@ def _time(text: str) -> str:
     return text
 
 
+def _pick(text: str) -> tuple[int, int]:
+    """'742:2' -> (742, 2). Без числа или с max: до лимита."""
+    number, _, count = text.partition(":")
+    if not number.isdigit() or not (count.isdigit() or count in ("", "max")):
+        raise argparse.ArgumentTypeError("нужны номер и штуки, например 742:2")
+    return int(number), int(count) if count.isdigit() else 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="kazcoins sniper")
     ap.add_argument("--watch", nargs="*", action="extend", default=[],
                     help="подстроки названий: --watch FIFA Olympic")
     ap.add_argument("--watch-id", type=int, default=None, help="конкретный номер монеты")
+    ap.add_argument("--pick", type=_pick, action="append", default=[], metavar="НОМЕР:ШТУК",
+                    help="купить именно эту монету: --pick 742:2 --pick 737 (без числа до лимита)")
     ap.add_argument("--rare-only", action="store_true", default=True,
                     help="только новинки и редкие (по умолчанию ВКЛ). Отключить: --no-rare-only")
     ap.add_argument("--no-rare-only", dest="rare_only", action="store_false",
@@ -68,6 +78,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--shop-hours", action="store_true",
                     help="работать всё время, пока магазин открыт, часы берутся с его сайта. Так и есть "
                          "по умолчанию, если не указаны --at, --until, --max-minutes или --no-wait")
+    ap.add_argument("--timer", type=int, default=0, metavar="МИНУТ",
+                    help="остановиться через столько минут после запуска, даже если магазин ещё "
+                         "не открылся (0 = без таймера)")
     ap.add_argument("--keep-on", action="store_true",
                     help="после оплаты искать дальше, пока не кончится время")
     ap.add_argument("--after-first-minutes", type=float, default=0,
@@ -93,6 +106,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     a = ap.parse_args(argv)
     own = a.at or a.until or a.max_minutes is not None or a.no_wait
     a.shop_hours = a.shop_hours or not own
+    a.pick = dict(a.pick)
+    if a.pick:
+        a.rare_only, a.top = False, len(a.pick)
     a.at = a.at or "10:00"
     a.max_minutes = 180 if a.max_minutes is None else a.max_minutes
     return a
@@ -128,7 +144,7 @@ def dry_run(args) -> int:
     ids, mode = [c["id"] for c in good], "one" if args.branch else args.branch_mode
     stock = mode in BY_STOCK
     plan = make(good, args.order, args.top, args.qty == "max", mode, args.budget,
-                stock=api.ask_all(api.branch_stock, ids) if stock else {})
+                stock=api.ask_all(api.branch_stock, ids) if stock else {}, asks=args.pick)
     for s in plan.steps:
         c, where = s.coin, ", ".join(s.places)
         log(f"добавил бы #{c['id']} {c.get('name')}, {s.count} шт., выпуск {c.get('prod_date')}"
@@ -137,11 +153,11 @@ def dry_run(args) -> int:
         log("остатки по филиалам узнать не удалось, бот взял бы первый доступный")
     taken = {s.coin["id"] for s in plan.steps}
     for c in coins:
-        if c.get("id") not in taken:
+        if c.get("id") not in taken and (not flt.ids or c.get("id") in flt.ids):
             why = reject_reason(c, flt, today, soon) or plan.left.get(c["id"], "не вошла в расчёт")
             log(f"пропустил бы #{c.get('id')} {c.get('name')}: {why}")
     log(f"подходит монет: {len(good)} из {len(coins)}, взял бы {plan.pieces} шт. на {plan.cost} ₸")
-    if args.qty == "max" and plan.steps:
+    if (args.qty == "max" or args.pick) and plan.steps:
         log("число штук примерное: точный лимит сайт показывает только после входа")
     return 0
 

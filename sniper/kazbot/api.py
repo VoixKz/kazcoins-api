@@ -75,11 +75,6 @@ def soon_on_sale_ids() -> set[int]:
     return out
 
 
-def cities() -> list[str]:
-    names = [it.get("name") for it in _items(try_api_get("/api/cities")) if isinstance(it, dict)]
-    return sorted({n for n in names if isinstance(n, str) and n})
-
-
 COUNT_KEYS = ("quantity", "count", "available", "balance", "remains", "amount")
 NAME_KEYS = ("branch_name", "branch", "name", "name_", "title")
 

@@ -55,3 +55,9 @@ def test_empty_fields_do_not_crash():
     broken = {"id": 7, "name": None, "is_active": 1, "quantity": None, "prod_date": None}
     assert ids([broken, {"id": None}, {}, coin(1, "мусор")]) == []
     assert ids([broken], Filter(rare_only=False), need_stock=False) == [7]
+
+
+def test_only_marked_coins():
+    flt = Filter(rare_only=False, ids=frozenset({2, 3}))
+    assert ids([coin(1), coin(2, "2001-01-01"), coin(3, quantity=0)], flt) == [2]
+    assert reject_reason(coin(1), flt, TODAY, set()) == "не отмечена"

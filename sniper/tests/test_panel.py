@@ -49,7 +49,7 @@ def test_launch_to_cart_and_reopen(shop, panel, page):
     panel.start()
     page.goto(panel.url)
     expect(page.get_by_text("Монеты в корзине")).to_be_visible(timeout=10000)
-    expect(page.get_by_text("ALPHA, 1 шт., Astana branch")).to_be_visible()
+    expect(page.get_by_text("ALPHA, 1 шт., Астана")).to_be_visible()
     expect(page.get_by_text("примерно осталось на оплату")).to_be_visible()
     assert len(shop.cart) == 2
 
@@ -92,6 +92,7 @@ def test_settings_presets_and_rehearsal(shop, panel, page):
     button(page, "Закрыть").click()
     assert shop.cart == []
 
+    page.get_by_role("tab", name="Лог", exact=True).click()
     button(page, "Сохранить лог").click()
     expect(page.get_by_text("Лог сохранён")).to_be_visible()
     assert list(panel.home.parent.glob("kazcoins-log-*.txt"))
@@ -126,7 +127,6 @@ def test_whole_day_while_the_shop_is_open(shop, panel, page):
     panel.start()
     page.goto(panel.url)
     expect(page.get_by_text("Магазин открыт до 23:59, начинаю сразу")).to_be_visible(timeout=10000)
-    expect(page.get_by_label("Время старта")).to_be_hidden()
     expect(page.get_by_role("checkbox", name="После оплаты искать дальше")).to_be_checked()
     button(page, "Запустить").click()
     button(page, "Перейти к оплате").click(timeout=30000)
@@ -156,8 +156,8 @@ def test_maximum_preset_from_test_to_cart(shop, panel, page):
     expect(page.get_by_label("Разных монет")).to_have_value("50")
 
     button(page, "Тест без покупки").click()
-    expect(page.get_by_text("Всего 6 шт. примерно на 8\u00a0000\u00a0₸. Филиал: Almaty branch, "
-                            "недостающее: Astana branch")).to_be_visible()
+    expect(page.get_by_text("Всего 6 шт. примерно на 8\u00a0000\u00a0₸. Филиал: Алматы, "
+                            "недостающее: Астана")).to_be_visible()
     expect(page.get_by_text("Точный лимит сайт показывает только после входа")).to_be_visible()
     button(page, "Закрыть").click()
     assert shop.cart == []
@@ -171,7 +171,7 @@ def test_maximum_preset_from_test_to_cart(shop, panel, page):
     assert sorted((c["coin"], c["branch"], c["count"]) for c in shop.cart) == [
         (901, "Almaty branch", 3), (901, "Astana branch", 1), (902, "Almaty branch", 2)]
     expect(page.get_by_text("Всего 6 шт. на 8\u00a0000\u00a0₸")).to_be_visible()
-    expect(page.get_by_text("Филиалов: 2, это разные заказы. Начните с «Almaty branch»")).to_be_visible()
+    expect(page.get_by_text("Филиалов: 2, это разные заказы. Начните с «Алматы»")).to_be_visible()
 
 
 def test_rare_by_mintage_and_budget_fields(shop, panel, page):
@@ -180,9 +180,74 @@ def test_rare_by_mintage_and_budget_fields(shop, panel, page):
     panel.start()
     page.goto(panel.url)
     choose(page, "Пресет", "Редкие по тиражу")
-    expect(page.get_by_text("тираж 500", exact=True)).to_be_visible(timeout=10000)
+    choose(page, "Какие показать", "Подходят под настройки")
+    expect(page.get_by_text("тираж\u00a0500")).to_be_visible(timeout=10000)
     expect(page.get_by_text("ALPHA")).to_be_hidden()
     page.get_by_label("Не дороже").fill("1500")
     button(page, "Тест без покупки").click()
     expect(page.get_by_text("Всего 2 шт. примерно на 1\u00a0400\u00a0₸")).to_be_visible()
     expect(page.get_by_text("тираж больше выбранного")).to_be_visible()
+
+
+def row(page, name):
+    return page.locator(".coin-row.pickable").filter(has_text=name)
+
+
+def test_pick_coins_in_the_catalogue_and_buy_them(shop, panel, page):
+    shop.exact, shop.limit = True, {901: 2, 902: 10, 903: 2}
+    silver, base = {"material_type": {"name": "Silver"}}, {"material_type": {"name": "Base metals"}}
+    shop.add_coin(901, "2026-10-01", {"Astana branch": 9}, name="ALPHA", price=41000, quantity=9, **silver)
+    shop.add_coin(902, "2015-09-01", {"Astana branch": 9}, name="BETA", price=1000, quantity=9, **base)
+    shop.add_coin(903, "2026-11-01", {"Astana branch": 9}, name="GAMMA", price=2000, quantity=9, **silver)
+    panel.start()
+    page.goto(panel.url)
+    names = page.locator(".coin-row .name")
+    expect(names).to_have_text(["GAMMA", "ALPHA", "BETA"], timeout=10000)
+    choose(page, "Порядок", "Сначала дешёвые")
+    expect(names).to_have_text(["BETA", "GAMMA", "ALPHA"])
+    page.get_by_label("Поиск монеты").fill("серебро alp")
+    expect(names).to_have_text(["ALPHA"])
+
+    row(page, "ALPHA").get_by_role("checkbox").click()          # предлагает обычный лимит серебра
+    expect(page.get_by_label("Штук, ALPHA")).to_have_value("2")
+    expect(page.get_by_role("radio", name="Отмеченные в каталоге")).to_be_checked()
+    expect(page.get_by_label("Разных монет")).to_be_hidden()
+    page.get_by_label("Поиск монеты").fill("")
+    row(page, "BETA").get_by_text("BETA").click()
+    expect(page.get_by_label("Штук, BETA")).to_have_value("10")
+    page.get_by_label("Штук, BETA").fill("3")
+    expect(page.locator(".chosen")).to_contain_text("Отмечено монет: 2, всего 5 шт. на 85\u00a0000\u00a0₸")
+
+    button(page, "Тест без покупки").click()
+    expect(page.get_by_text("Бот добавил бы: 2")).to_be_visible()
+    expect(page.get_by_text("3 шт. по 1\u00a0000\u00a0₸")).to_be_visible()
+    expect(page.get_by_text("Пропустил бы")).to_be_hidden()
+    button(page, "Закрыть").click()
+    button(page, "Запустить").click()
+    expect(page.get_by_text("Монеты в корзине")).to_be_visible(timeout=30000)
+    assert sorted((c["coin"], c["count"]) for c in shop.cart) == [(901, 2), (902, 3)]
+    expect(row(page, "ALPHA")).to_contain_text("лимит 2")       # после входа лимит точный
+
+
+def test_own_branch_and_timer(shop, panel, page):
+    shop.add_coin(901, "2026-10-01", {"Pavlodar branch": 1}, name="ALPHA")
+    shop.add_coin(902, "2026-10-01", {"Pavlodar branch": 0, "Atyrau branch": 1}, name="BETA")
+    shop.closes = "23:59:00"
+    panel.start()
+    page.goto(panel.url)
+    page.get_by_text("Только тот, что выберу я").click()
+    choose(page, "Филиал", "Павлодар")
+    button(page, "Тест без покупки").click()
+    expect(page.get_by_text("Филиал: Павлодар")).to_be_visible()
+    expect(page.get_by_text("нет в филиале «Павлодар»")).to_be_visible()
+    button(page, "Закрыть").click()
+    page.get_by_text("Дополнительно").click()
+    page.get_by_label("Таймер от запуска").fill("15")
+    expect(page.get_by_text("Таймер остановит бота в")).to_be_visible()
+    shop.coins[0]["quantity"] = 0                               # пока купить нечего
+    button(page, "Запустить").click()
+    expect(page.get_by_text("осталось по таймеру")).to_be_visible(timeout=20000)
+    expect(page.locator(".coin-time")).to_contain_text("14:")
+    shop.coins[0]["quantity"] = 5
+    expect(page.get_by_text("примерно осталось на оплату")).to_be_visible(timeout=30000)
+    assert [(c["coin"], c["branch"]) for c in shop.cart] == [(901, "Pavlodar branch")]

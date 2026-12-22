@@ -27,14 +27,15 @@ class BotState:
         self._seq = 0
         self._log: list[dict] = []
         self._data = {"version": VERSION, "pid": os.getpid(), "busy": False,
-                      "profile": "", "channel": "", "login": None}
+                      "profile": "", "channel": "", "login": None,
+                      "limits": {}}         # {номер: лимит}, что показал сайт после входа
         self.reset()
 
     def reset(self):
         self.update(stage="opening", message="", problem="", captcha=False,
                     start_at=None, start_text="", search_until=None, cart_until=None,
                     branch=None, unsure=False, found=[], added=[], failed=[], left=[],
-                    done=[], can_go_on=False, until=None)
+                    done=[], can_go_on=False, until=None, timer_until=None, timer_min=0)
 
     def update(self, **kw):
         with self._lock:

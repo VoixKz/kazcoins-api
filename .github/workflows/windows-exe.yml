@@ -16,8 +16,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12", cache: pip, cache-dependency-path: "sniper/requirements*.txt"}
-      - run: python -m pip install -q -r requirements.txt "nicegui>=4.2,<5" pytest pytest-xdist
-      - run: python -m pytest -q -n 3
+      - name: SETUP.bat
+        shell: cmd
+        run: SETUP.bat < nul
+      - run: .venv\Scripts\python.exe -m pip install -q pytest pytest-xdist psutil pillow
+      - name: window from START.bat
+        env: {KAZCOINS_SHOTS: "${{ github.workspace }}/shots"}
+        run: .venv\Scripts\python.exe -m pytest -q tests/test_window.py
+      - run: .venv\Scripts\python.exe -m pytest -q -n 3 --ignore tests/test_window.py
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: shots-start-bat, path: shots}
 
   exe:
     runs-on: windows-latest
@@ -27,13 +37,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12", cache: pip, cache-dependency-path: "sniper/requirements*.txt"}
-      - run: python -m pip install -q -r requirements.txt "nicegui>=4.2,<5" pyinstaller pytest pytest-xdist psutil
+      - run: >
+          python -m pip install -q -r requirements.txt -r requirements-pult.txt
+          pyinstaller pytest pytest-xdist psutil pillow
       - name: build
         run: >
-          pyinstaller --onefile --noconfirm --log-level WARN --name kazcoins-sniper
-          --collect-all nicegui --add-data "panel/style.css;panel" pult.py
+          pyinstaller --onefile --windowed --noconfirm --log-level WARN --name kazcoins-sniper
+          --icon panel/icon.ico --splash panel/splash.png --collect-all nicegui
+          --add-data "panel/style.css;panel" --add-data "panel/icon.ico;panel" pult.py
       - uses: actions/upload-artifact@v4
         with: {name: kazcoins-sniper, path: sniper/dist/kazcoins-sniper.exe}
+      - name: window from the exe
+        shell: bash
+        env: {KAZCOINS_SHOTS: "${{ github.workspace }}/shots"}
+        run: KAZCOINS_EXE="$(cygpath -w "$PWD/dist/kazcoins-sniper.exe")" python -m pytest -q tests/test_window.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: shots-exe, path: shots}
       - name: panel tests against the exe
         shell: bash
         run: KAZCOINS_EXE="$(cygpath -w "$PWD/dist/kazcoins-sniper.exe")" python -m pytest -q -n 2 tests/test_panel.py
@@ -43,4 +63,4 @@ jobs:
         run: >
           gh release create "windows-${{ github.run_number }}" dist/kazcoins-sniper.exe
           --target "$GITHUB_SHA" --title "kazcoins sniper для Windows, сборка ${{ github.run_number }}"
-          --notes "Скачайте kazcoins-sniper.exe и запустите. Нужен только Google Chrome, Python не нужен."
+          --notes "Скачайте kazcoins-sniper.exe и запустите: откроется отдельное окно. Нужен только Google Chrome, Python не нужен."

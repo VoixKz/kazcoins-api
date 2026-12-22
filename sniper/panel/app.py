@@ -11,22 +11,28 @@ from nicegui import app, run, ui
 
 from kazbot import VERSION
 from kazbot.osutil import find_browser, home
+from kazbot.plan import city
 
 from . import report, view
 from .botproc import OVER, BotError, BotProc
-from .catalogue import Catalogue
-from .settings import ABOUT, BUILTIN, Settings, Store
+from .catalogue import Catalogue, metal
+from .settings import ABOUT, BUILTIN, MOST_PIECES, Settings, Store
 
 AGES = {0: "сегодня", 30: "30 дней", 365: "год", 4000: "любое время", -1: "своё число дней"}
-MODES = {"rare": "Новые, по дате выпуска", "mintage": "Редкие, по тиражу", "name": "По названию",
+MODES = {"pick": "Отмеченные в каталоге", "rare": "Новые, по дате выпуска", "mintage": "Редкие, по тиражу", "name": "По названию",
          "id": "По номеру", "any": "Все, что есть в наличии"}
 ORDER = {"new": "новые", "mintage": "с малым тиражом", "count": "которых дадут больше", "cheap": "дешёвые"}
-BRANCHES = {"one": "Первый доступный, один на всё", "best": "Где монет больше, один на всё",
-            "many": "Где монет больше, недостающее из других", "fixed": "Конкретный филиал",
-            "any": "Свой для каждой монеты"}
+# Название, а со второй строки пояснение
+BRANCHES = {"one": "Любой, лишь бы быстрее\nПервый, где монета есть. Остальные монеты берёт там же",
+            "best": "Один, где монет больше\nСравнит филиалы и соберёт всё одним заказом",
+            "many": "Несколько, чтобы купить больше\nЧего нет в главном филиале, возьмёт в других. "
+                    "Каждый филиал это отдельный заказ, на оплату всех около 15 минут",
+            "fixed": "Только тот, что выберу я\nЕсли монеты в нём нет, бот её пропустит"}
+WITH_NOTE = """<div>{{ props.label.split("\\n")[0] }}</div><div class="hint">{{ props.label.split("\\n")[1] }}</div>"""
 
-HOURS = {"shop": "Всё время, пока магазин открыт", "own": "В свои часы"}
-
+SHOW = {"all": "Все монеты", "stock": "В наличии", "fit": "Подходят под настройки", "picked": "Отмеченные"}
+SORT = {"new": "Сначала новые", "name": "По названию", "cheap": "Сначала дешёвые", "costly": "Сначала дорогие",
+        "mintage": "С малым тиражом"}
 R = 97                                   # радиус насечек монеты
 STEP = 2 * math.pi * R / view.REEDS
 
@@ -96,8 +102,16 @@ class View:
             with ui.element("section").classes("work"):
                 self._now()
                 self.basket = ui.element("div").classes("basket")
-                self.list_box = ui.element("div")
-                self._log()
+                with ui.element("div").classes("w-full"):
+                    self.tabs = ui.tabs(value="coins").props("dense align=left no-caps inline-label")
+                    with self.tabs:
+                        ui.tab("coins", label="Каталог")
+                        ui.tab("log", label="Лог")
+                    with ui.element("div").bind_visibility_from(self.tabs, "value", value="coins"):
+                        self.found = ui.element("div").classes("found")
+                        self._catalogue()
+                    with ui.element("div").bind_visibility_from(self.tabs, "value", value="log"):
+                        self._log()
         self.saved = asdict(self.p.s)
         self.refresh()
         ui.timer(0.5, self.refresh)
@@ -137,6 +151,7 @@ class View:
         ui.html('<h2 class="part">Что ловить</h2>', sanitize=False)
         self._add(ui.radio(MODES).props("dense").classes("gap-1").bind_value(s, "mode"))
         with ui.element("div").classes("w-full q-mt-sm"):
+            self.pick_hint = ui.label().classes("hint").bind_visibility_from(s, "mode", value="pick")
             with ui.element("div").classes("pair").bind_visibility_from(s, "mode", value="rare"):
                 ui.label("Выпущены за")
                 self.age = self._add(ui.select(AGES, value=self._age_choice(), on_change=self._age_changed)
@@ -168,11 +183,13 @@ class View:
 
     def _how_many(self):
         ui.html('<h2 class="part">Сколько</h2>', sanitize=False)
-        self._number("Разных монет", "top")
-        with ui.element("div").classes("pair q-mt-sm"):
-            ui.label("Каждой")
-            self._add(ui.radio({"1": "1 штуку", "max": "до лимита"}).props("dense inline")
-                      .bind_value(self.p.s, "qty"))
+        with ui.element("div").classes("w-full").bind_visibility_from(
+                self.p.s, "mode", backward=lambda m: m != "pick"):
+            self._number("Разных монет", "top")
+            with ui.element("div").classes("pair q-mt-sm"):
+                ui.label("Каждой")
+                self._add(ui.radio({"1": "1 штуку", "max": "до лимита"}).props("dense inline")
+                          .bind_value(self.p.s, "qty"))
         with ui.element("div").classes("pair q-mt-sm"):
             ui.label("Не дороже")
             n = ui.number(value=self.p.s.budget or None, step=10000, placeholder="без ограничения").props(
@@ -183,29 +200,17 @@ class View:
 
     def _branch(self):
         s = self.p.s
-        ui.html('<h2 class="part">Филиал</h2>', sanitize=False)
-        self._add(ui.radio(BRANCHES).props("dense").classes("gap-1").bind_value(s, "branch_mode"))
-        self.branch = ui.select([], label="Название или его часть", with_input=True, clearable=True,
-                                new_value_mode="add-unique",
-                                on_change=lambda e: setattr(s, "branch", e.value or "")) \
+        ui.html('<h2 class="part">Из какого филиала покупать</h2>', sanitize=False)
+        with self._add(ui.radio(BRANCHES).props("dense").classes("noted").bind_value(s, "branch_mode")) as radio:
+            radio.add_slot("label", WITH_NOTE)
+        self.branch = ui.select({}, label="Филиал", on_change=lambda e: setattr(s, "branch", e.value or "")) \
             .props("outlined dense options-dense hide-bottom-space").classes("w-full q-mt-sm") \
             .bind_visibility_from(s, "branch_mode", value="fixed")
         self._add(self.branch, "branch")
-        ui.label("Каждый филиал это отдельный заказ. На оплату всех около 15 минут").classes("hint q-mt-xs") \
-            .bind_visibility_from(s, "branch_mode", backward=lambda m: m in ("any", "many"))
 
     def _start(self):
         ui.html('<h2 class="part">Когда работать</h2>', sanitize=False)
-        self._add(ui.radio(HOURS).props("dense").classes("gap-1").bind_value(self.p.s, "hours"))
-        with ui.element("div").classes("pair q-mt-sm").bind_visibility_from(self.p.s, "hours", value="own"):
-            ui.label("По Астане")
-            with ui.row().classes("items-center no-wrap gap-2"):
-                for word, field, text, label in (("с", "at", "10:00", "Время старта"),
-                                                 ("до", "until", "13:00", "Время окончания")):
-                    ui.label(word)
-                    self._add(ui.input(placeholder=text)
-                              .props(f'outlined dense hide-bottom-space mask="##:##" aria-label="{label}"')
-                              .style("width: 84px").bind_value(self.p.s, field), field)
+        ui.label("В любое время, пока магазин открыт. Запускать можно заранее или посреди дня")
         self.plan = ui.label().classes("hint q-mt-xs")
         self._add(ui.checkbox("После оплаты искать дальше").bind_value(self.p.s, "keep_on")
                   .props("dense").classes("q-mt-sm"))
@@ -214,20 +219,27 @@ class View:
         s = self.p.s
         with ui.expansion("Дополнительно").props("dense dense-toggle").classes("w-full q-mt-md") as self.more:
             with ui.column().classes("w-full gap-3 q-pt-sm"):
+                with ui.element("div").classes("pair"):
+                    ui.label("Таймер от запуска")
+                    n = ui.number(value=s.timer or None, step=5, placeholder="без таймера").props(
+                        'outlined dense hide-bottom-space suffix="мин" aria-label="Таймер от запуска"')
+                    n.style("width: 156px").bind_value(s, "timer", forward=lambda v: int(v) if v else 0,
+                                                       backward=lambda v: v or None)
+                    self._add(n, "timer")
+                    ui.label("Идёт с нажатия «Запустить», даже если магазин ещё закрыт. Бот остановится, "
+                             "когда всё куплено или время вышло").classes("hint")
                 self._number("После первой монеты искать, мин", "after_first_minutes",
                              "На оплату около 15 минут с первой монеты")
                 self._number("Проверять каталог каждые, мс", "interval_ms", "Не меньше 1000")
                 self._number("Проверка перед стартом, сек", "preflight_sec")
                 self._add(ui.checkbox("Не делать проверку").bind_value(s, "skip_preflight").props("dense"))
-                self._add(ui.checkbox("Не ждать старта, искать сразу").bind_value(s, "no_wait").props("dense")
-                          .bind_visibility_from(s, "hours", value="own"))
                 self._add(ui.checkbox("Пробовать монеты только для мобильного приложения")
                           .bind_value(s, "include_app_only").props("dense"))
                 self._add(ui.radio({"chrome": "Chrome", "msedge": "Edge"}).props("dense inline")
                           .bind_value(s, "channel"))
                 self._add(ui.input("Папка профиля Chrome", placeholder="~/kazcoins-profile")
                           .props("outlined dense").classes("w-full").bind_value(s, "profile"))
-        self.advanced = {"after_first_minutes", "interval_ms", "preflight_sec"}
+        self.advanced = {"timer", "after_first_minutes", "interval_ms", "preflight_sec"}
 
     def _actions(self):
         with ui.element("div").classes("setup-actions"):
@@ -253,11 +265,29 @@ class View:
                 self.checks = ui.element("div").classes("checks")
 
     def _log(self):
-        with ui.element("div").classes("w-full").style("display: flex; flex-direction: column; flex: 1 0 auto"):
-            with ui.element("div").classes("list-head q-mb-xs"):
-                ui.html("<h2>Лог</h2>", sanitize=False).style("flex: 1")
-                ui.button("Сохранить лог", on_click=self._save_log).props("flat dense")
-            self.log = ui.log(max_lines=300).classes("log")
+        with ui.element("div").classes("list-head q-my-sm"):
+            ui.label("Что делал бот").classes("hint")
+            ui.button("Сохранить лог", on_click=self._save_log).props("flat dense")
+        self.log = ui.log(max_lines=300).classes("log")
+
+    def _catalogue(self):
+        with ui.element("div").classes("tools"):
+            self.query = ui.input(placeholder="Название, металл или номер") \
+                .props('outlined dense clearable debounce=150 aria-label="Поиск монеты"')
+            with self.query.add_slot("prepend"):
+                ui.icon("search").props("size=20px")
+            self.show = ui.select(SHOW, value="all").props('outlined dense options-dense aria-label="Какие показать"')
+            self.sort = ui.select(SORT, value="new").props('outlined dense options-dense aria-label="Порядок"')
+        with ui.element("div").classes("chosen") as self.chosen:
+            self.chosen_text = ui.label()
+            self.use = ui.button("Покупать отмеченные", on_click=lambda: setattr(self.p.s, "mode", "pick")) \
+                .props("flat dense")
+            self.clear = ui.button("Снять все", on_click=lambda: setattr(self.p.s, "picks", {})).props("flat dense")
+        with ui.element("div").classes("list-head"):
+            self.stamp = ui.label().classes("hint")
+            self.again = ui.button("Обновить", on_click=self._refresh_catalogue).props("flat dense")
+        self.rows_box = ui.element("div").classes("rows")
+        self.rows: dict = {}             # номер монеты -> (строка, галочка, штуки, подпись о лимите)
 
     def _changed(self, key: str, value) -> bool:
         if self.shown.get(key) == value:
@@ -288,7 +318,10 @@ class View:
         self.trouble.set_visibility(bool(trouble))
         self._draw_checks(st)
         self._draw_basket(st)
-        self._draw_coins(st)
+        p.cat.limits.update({int(i): n for i, n in ((st or {}).get("limits") or {}).items()})
+        self._draw_found(st)
+        self._draw_catalogue()
+        self._draw_picks()
 
         lines = [x for x in p.bot.log if x["seq"] > self.log_seq or x["seq"] < self.log_seq - 500]
         if p.bot.log and p.bot.log[-1]["seq"] < self.log_seq:
@@ -312,7 +345,7 @@ class View:
             self.go.props("color=ink-2" if busy else "color=primary")
 
         self.plan.set_text("" if busy else view.planned_start(s, hours=p.cat.hours))
-        endless = s.qty == "max" and not s.budget
+        endless = s.qty == "max" and not s.budget and s.mode != "pick"
         self.many_hint.set_text("Без суммы может набраться на миллионы тенге. Сколько выйдет, покажет "
                                 "«Тест без покупки»" if endless else "Доставка сюда не входит")
         self.many_hint.set_visibility(bool(endless or s.budget))
@@ -321,8 +354,9 @@ class View:
         self.age_hint.set_visibility(self.age.value == 4000)
         if not custom and self.age.value != s.max_age_days:
             self.age.set_value(self._age_choice())
-        if self._changed("branches", (tuple(p.cat.cities), s.branch)):
-            self.branch.set_options(sorted({*p.cat.cities, s.branch} - {""}), value=s.branch or None)
+        if self._changed("branches", (sorted(p.cat.branches), s.branch)):
+            names = sorted({*p.cat.branches, s.branch} - {""}, key=city)
+            self.branch.set_options({b: city(b) for b in names}, value=s.branch or None)
 
         now = asdict(s)
         if now != self.saved:
@@ -365,12 +399,12 @@ class View:
             if done:
                 ui.label("Раньше за этот запуск").classes("title")
                 for c in done:
-                    ui.label(f"{c['name']}, {c['qty']} шт., {c['branch']}")
+                    ui.label(f"{c['name']}, {c['qty']} шт., {view.where(c)}")
             if not cart:
                 return
             ui.label("В корзине" if st["added"] else "Возможно, в корзине").classes("title")
             for c in st["added"]:
-                ui.label(f"{c['name']}, {c['qty']} шт., {c['branch']}")
+                ui.label(f"{c['name']}, {c['qty']} шт., {view.where(c)}")
             total, orders = view.cart_total(st)
             if total:
                 ui.label(total).classes("text-weight-bold q-mt-xs")
@@ -385,44 +419,114 @@ class View:
                 ui.button(text, on_click=self._checkout) \
                     .props("unelevated color=brass")
 
-    def _draw_coins(self, st):
-        running = view.search_began(st)
-        cat, s = self.p.cat, self.p.s
-        if running:
-            coins = st["found"]
-            why = {c["id"]: c["reason"] for c in [*st["left"], *st["failed"]]}
-        else:
-            coins = [] if s.errors() else cat.matches(s)
-            why = {}
-        key = (running, self.p.busy, [(c["id"], c.get("quantity"), why.get(c["id"])) for c in coins],
-               cat.at, cat.site, cat.wait_s() > 0, s.mode)
-        if not self._changed("coins", key):
+    def _draw_found(self, st):
+        """Что бот нашёл за этот запуск и почему что-то не взял."""
+        began = view.search_began(st)
+        self.found.set_visibility(began)
+        coins = st["found"] if began else []
+        why = {c["id"]: c["reason"] for c in [*st["left"], *st["failed"]]} if began else {}
+        if not self._changed("found", (began, [(c["id"], c.get("quantity"), why.get(c["id"])) for c in coins])):
             return
-        self.list_box.clear()
-        with self.list_box:
-            with ui.element("div").classes("list-head"):
-                ui.html(f"<h2>{'Найдено' if running else 'Подходят сейчас'}</h2>", sanitize=False)
-                ui.label(f"каталог от {cat.at:%d.%m, %H:%M}" if cat.at and not running else "").classes("hint")
-                if not self.p.busy:
-                    b = ui.button("Обновить", on_click=self._refresh_catalogue).props("flat dense")
-                    b.set_enabled(cat.wait_s() == 0)
+        self.found.clear()
+        with self.found:
+            ui.html("<h2>Найдено</h2>", sanitize=False)
             if not coins:
-                ui.label("Пока ничего не нашлось" if running else
-                         "Каталог ещё не загружен" if not cat.coins else
-                         "Ни одна монета каталога не подходит. Измените настройки слева").classes("hint q-mt-xs")
+                ui.label("Пока ничего не нашлось").classes("hint")
             for c in coins:
-                with ui.element("div").classes("coin-row"):
+                with ui.element("div").classes("coin-row plain"):
                     ui.label(f"#{c['id']}").classes("num")
-                    with ui.element("div"):
-                        ui.label(c.get("name") or "Без названия").classes("name")
-                        if s.mode == "mintage":
-                            ui.label(f"тираж {c.get('circulation')}").classes("hint")
-                        if why.get(c["id"]):
-                            ui.label(why[c["id"]]).classes("hint")
-                    ui.label(view.day(c.get("prod_date"))).classes("date")
-                    ui.label(view.money(c.get("price"))).classes("price")
-                    n = c.get("quantity") or 0
-                    ui.label("в наличии" if n > 0 else "нет в наличии").classes("stock" + ("" if n > 0 else " none"))
+                    ui.label(c.get("name") or "Без названия").classes("name")
+                    ui.label(why.get(c["id"]) or view.money(c.get("price"))).classes("why hint")
+
+    def _draw_catalogue(self):
+        cat, s = self.p.cat, self.p.s
+        words, show = self.query.value or "", self.show.value
+        self.stamp.set_text(f"Сайт отдал {cat.at:%d.%m в %H:%M}, монет: {len(cat.coins)}" if cat.at else "")
+        self.again.set_enabled(cat.wait_s() == 0)
+        coins = cat.browse(words, show, self.sort.value, s)
+        if not self._changed("coins", ([c["id"] for c in coins], cat.at, cat.site, bool(cat.coins))):
+            return
+        self.rows_box.clear()
+        self.rows = {}
+        with self.rows_box:
+            if not coins:
+                ui.label("Каталог ещё не загружен" if not cat.coins else
+                         "Ничего не найдено. Измените поиск" if words.strip() else
+                         {"picked": "Вы ещё ничего не отметили",
+                          "fit": "Ни одна монета не подходит. Измените настройки",
+                          "stock": "Сейчас в наличии нет ни одной монеты"}.get(show, "Каталог пуст")).classes("hint")
+            for c in coins:
+                self._coin_row(c)
+
+    def _coin_row(self, c: dict):
+        cid, name = c["id"], c.get("name") or "Без названия"
+        made = c.get("circulation")
+        about = [f"#{cid}", metal(c), f"тираж\u00a0{made:,}".replace(",", "\u00a0") if isinstance(made, int) and made > 0 else "",
+                 f"выпуск\u00a0{view.day(c.get('prod_date'))}" if view.day(c.get("prod_date")) else ""]
+        have = (c.get("quantity") or 0) > 0
+        stock = ("не продаётся" if c.get("is_active") != 1 else
+                 "только в приложении" if c.get("is_sale_mobile_app_only") == 1 else
+                 "в наличии" if have else "нет в наличии")
+        with ui.element("div").classes("coin-row pickable") as row:
+            box = ui.checkbox(value=False, on_change=lambda e: self._pick(cid, e.value)) \
+                .props(f'dense aria-label="{name.replace(chr(34), "")}"')
+            with ui.element("div").classes("what").on("click", lambda: box.enabled and box.set_value(not box.value)):
+                ui.label(name).classes("name")
+                ui.label(", ".join(x for x in about if x)).classes("hint")
+            ui.label(view.money(c.get("price"))).classes("price")
+            ui.label(stock).classes("stock" + ("" if stock == "в наличии" else " none"))
+            with ui.element("div").classes("pieces"):
+                n = ui.number(value=None, min=1, step=1, on_change=lambda e: self._pieces(cid, e.value)) \
+                    .props(f'outlined dense hide-bottom-space aria-label="Штук, {name.replace(chr(34), "")}"')
+                limit = ui.label().classes("hint")
+        self.rows[cid] = (row, box, n, limit, c)
+
+    def _draw_picks(self):
+        """Галочки и штуки. Строки не пересоздаёт, чтобы не сбить ввод."""
+        s, busy, cat = self.p.s, self.p.busy, self.p.cat
+        key = (s.picks, busy, dict(cat.limits), list(self.rows), cat.at, s.mode)
+        if not self._changed("picks", key):
+            return
+        for cid, (row, box, n, label, coin) in self.rows.items():
+            count, (limit, exact) = s.picks.get(str(cid)), cat.limit(coin)
+            box.set_value(count is not None)
+            box.set_enabled(not busy)
+            n.set_visibility(count is not None)
+            n.set_enabled(not busy)
+            if count is not None and n.value != count:
+                n.set_value(count)
+            row.classes(add="on" if count else "", remove="" if count else "on")
+            label.set_text("лимит исчерпан" if exact and not limit else
+                           f"{'лимит' if exact else 'обычно до'} {limit}")
+        text = view.picks_total(s, cat.coins)
+        self.pick_hint.set_text(text or "Отметьте монеты в каталоге")
+        self.chosen.set_visibility(bool(s.picks))
+        other = s.mode != "pick"
+        self.chosen_text.set_text(f"{text}. Но в настройках выбрано «{MODES[s.mode]}»" if other else text)
+        self.use.set_visibility(other)
+        self.use.set_enabled(not busy)
+        self.clear.set_enabled(not busy)
+
+    def _pick(self, cid: int, on: bool):
+        s, key = self.p.s, str(cid)
+        if on == (key in s.picks):
+            return                          # галочку переставила программа, а не человек
+        if on:
+            limit, _ = self.p.cat.limit(self.rows[cid][-1])
+            s.picks = {**s.picks, key: max(1, limit)}
+            s.mode = "pick"
+        else:
+            s.picks = {i: n for i, n in s.picks.items() if i != key}
+
+    def _pieces(self, cid: int, value):
+        s, key = self.p.s, str(cid)
+        if key not in s.picks or not value:
+            return
+        limit, exact = self.p.cat.limit(self.rows[cid][-1])
+        n = max(1, min(int(value), limit if exact and limit else MOST_PIECES))
+        s.picks = {**s.picks, key: n}
+        if n != value:
+            self.rows[cid][2].set_value(n)
 
     # ------------------------------------------------------------ действия
 
@@ -483,7 +587,7 @@ class View:
         if errors and not only_clear:
             if self.advanced & set(errors):
                 self.more.open()
-            ui.notify("Исправьте отмеченные поля", type="negative")
+            ui.notify(errors.get("picks") or "Исправьте отмеченные поля", type="negative")
         return not errors
 
     async def _command(self, action, *args, launch: bool = True):
@@ -506,6 +610,7 @@ class View:
         elif self.p.busy:
             await self._command(self.p.bot.stop, launch=False)
         elif self._show_errors():
+            ui.run_javascript("document.querySelector('.work').scrollTo({top: 0, behavior: 'smooth'})")
             await self._command(self.p.bot.start, replace(self.p.s))
 
     async def _checkout(self):
@@ -542,7 +647,8 @@ class View:
                         ui.label(f"#{c['id']}").classes("num")
                         ui.label(c.get("name") or "Без названия").classes("name")
                         ui.label(f"{step.count} шт. по {view.money(c.get('price'))}").classes("why")
-                ui.label(f"Пропустил бы: {len(rest)}").classes("text-weight-bold q-mt-md")
+                if rest:
+                    ui.label(f"Пропустил бы: {len(rest)}").classes("text-weight-bold q-mt-md")
                 for c, why in rest:
                     with ui.element("div").classes("coin-row plain"):
                         ui.label(f"#{c.get('id')}").classes("num")

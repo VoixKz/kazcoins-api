@@ -68,22 +68,47 @@ def test_working_hours_are_said_in_words():
         ("Поиск закончен", "Когда закончите, закройте Chrome")
 
 
-@pytest.mark.parametrize("now, kw, text", [
-    (dict(hours=0), {}, "Старт сегодня в 10:00"),
-    (dict(hours=2), {}, "Время уже идёт, начну сразу"),
-    (dict(hours=4, minutes=30), {}, "Старт завтра в 10:00"),
-    (dict(hours=4, minutes=30), dict(until="14:00"), "Время уже идёт, начну сразу"),
-    (dict(hours=0), dict(until="09:00"), ""), (dict(hours=0), dict(until=None), ""),
+OPEN = {"status": True, "start_time": "10:00:00", "close_time": "13:00:00"}
+CLOSED = {**OPEN, "status": False}
+
+
+@pytest.mark.parametrize("hours, timer, text", [
+    (OPEN, 0, "Магазин открыт до 13:00, начинаю сразу"),
+    (CLOSED, 0, "Магазин откроется сегодня в 10:00, начну сам"),
+    (None, 0, "Часы работы узнаю на сайте магазина"),
+    (OPEN, 15, "Магазин открыт до 13:00, начинаю сразу. Таймер остановит бота в 09:15"),
+    (CLOSED, 75, "Магазин откроется сегодня в 10:00, начну сам. Таймер остановит бота в 10:15"),
+    (CLOSED, 15, "Магазин откроется сегодня в 10:00, начну сам. Но таймер закончится раньше, в 09:15. "
+                 "Увеличьте его в «Дополнительно»"),
+    (OPEN, -5, "Магазин открыт до 13:00, начинаю сразу"),
 ])
-def test_planned_start(now, kw, text):
-    assert view.planned_start(Settings(hours="own", **kw), NOW + timedelta(**now)) == text
+def test_planned_start(hours, timer, text):
+    assert view.planned_start(Settings(timer=timer), NOW, hours) == text
 
 
-def test_planned_start_by_shop_hours():
-    hours = {"status": True, "start_time": "10:00:00", "close_time": "13:00:00"}
-    assert view.planned_start(Settings(), NOW, hours) == "Магазин открыт до 13:00, начинаю сразу"
-    assert view.planned_start(Settings(), NOW, {**hours, "status": False}) == "Старт сегодня в 10:00"
-    assert "на сайте" in view.planned_start(Settings(), NOW)
+def test_timer_on_the_dial_from_launch_to_the_cart():
+    """Запустили заранее: таймер идёт и до открытия, и во время поиска. С корзиной важнее оплата."""
+    timer = dict(timer_until=at(minutes=14, seconds=32), timer_min=15)
+    d = view.dial(state(start_at=at(minutes=5), **timer), NOW)
+    assert (d.text, d.caption, d.kind) == ("14:32", "осталось по таймеру", "wait") and 50 < d.lit < 60
+    assert "До открытия 05:00" in view.headline(state(start_at=at(minutes=5), **timer), NOW)[1]
+    st = state(stage="searching", start_at=at(minutes=-1), until=at(hours=4), **timer)
+    assert (view.dial(st, NOW).text, view.dial(st, NOW).kind) == ("14:32", "search")
+    assert "Работаю до 09:14" in view.headline(st, NOW)[1]
+    assert view.dial({**st, "added": [COIN], "cart_until": at(minutes=9)}, NOW).text == "09:00"
+
+
+def test_login_without_launch_says_what_to_press():
+    st = state(stage="login", busy=False, login=False, message="Войдите через ЭЦП в окне Chrome")
+    assert "Потом нажмите «Запустить»" in view.headline(st, NOW)[1]
+    assert "нажмите «Запустить»" in view.headline(state(stage="ready", busy=False), NOW)[1].lower().replace("«запустить»", "«Запустить»")
+
+
+def test_picked_total():
+    coins = [{"id": 1, "price": 1000}, {"id": 2, "price": 500}]
+    assert view.picks_total(Settings(), coins) == ""
+    assert view.picks_total(Settings(picks={"1": 2, "2": 1, "9": 1}), coins) == \
+        "Отмечено монет: 3, всего 4 шт. на 2\u00a0500\u00a0₸"
 
 
 @pytest.mark.parametrize("st, asks", [
@@ -133,7 +158,7 @@ def test_cart_total_warns_about_several_orders():
     assert view.cart_total(state(added=[a])) == ("Всего 2 шт. на 600\u00a0₸", "")
     total, orders = view.cart_total(state(added=[a, b], branch="Astana"))
     assert total == "Всего 3 шт. на 1\u00a0600\u00a0₸"
-    assert orders.startswith("Филиалов: 2") and "Начните с «Astana»" in orders
+    assert orders.startswith("Филиалов: 2") and "Начните с «Астана»" in orders
     assert view.cart_total(state(unsure=True)) == ("", "")
 
 
@@ -142,7 +167,7 @@ def test_plan_total():
     s = Settings(branch_mode="many", qty="max")
     p = plan.make(coins, "new", 5, True, "many", limits={1: 5}, stock={1: {"Astana": 3, "Oral": 9 - 7}})
     assert view.plan_total(p, s) == ("Всего 5 шт. примерно на 5\u00a0000\u00a0₸. "
-                                     "Филиал: Astana, недостающее: Oral", view.LIMITS_NOTE)
+                                     "Филиал: Астана, недостающее: Oral", view.LIMITS_NOTE)
     p = plan.make(coins, "new", 5, True, "many", limits={1: 5})
     assert "не сказал" in view.plan_total(p, s)[1]
     assert view.plan_total(plan.Plan(), s) == ("", "")

@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from kazbot.osutil import default_profile
 from kazbot.plan import ORDERS
-from kazbot.schedule import minutes_between, parse_at
 from kazbot.selection import Filter
+
+
+MOST_PIECES = 50                    # больше штук одной монеты просить нельзя
 
 
 @dataclass
 class Settings:
-    mode: str = "rare"              # rare (по дате) | mintage | name | id | any
+    mode: str = "rare"              # pick (отмеченные) | rare (по дате) | mintage | name | id | any
+    picks: dict = field(default_factory=dict)   # {"номер": штук}, отмеченные в каталоге
     max_age_days: int = 4000
     max_mintage: int = 1000
     watch: str = ""                 # через запятую
@@ -25,17 +28,14 @@ class Settings:
     top: int = 5
     qty: str = "1"                  # 1 | max
     budget: int = 0                 # тенге, 0 = без ограничения
-    branch_mode: str = "one"        # one | best | many | fixed | any
+    branch_mode: str = "one"        # one | best | many | fixed
     branch: str = ""
-    hours: str = "shop"             # shop (пока магазин открыт) | own (с at до until)
-    at: str = "10:00"
-    until: str = "13:00"
     keep_on: bool = True            # после оплаты искать дальше
+    timer: int = 0                  # остановиться через столько минут после запуска, 0 = без таймера
     interval_ms: int = 1200
     after_first_minutes: int = 5
     preflight_sec: int = 180
     skip_preflight: bool = False
-    no_wait: bool = False
     profile: str = ""               # пусто = ~/kazcoins-profile
     channel: str = "chrome"         # chrome | msedge
 
@@ -48,48 +48,51 @@ class Settings:
     def errors(self) -> dict[str, str]:
         """{поле: что не так}. Пусто, если можно запускать."""
         out = {}
+        if self.mode == "pick" and not self.picks:
+            out["picks"] = "Отметьте монеты в каталоге"
         if self.mode == "name" and not self.words():
             out["watch"] = "Напишите слово из названия монеты"
         if self.mode == "id" and not _within(self.watch_id, 1, 10**7):
             out["watch_id"] = "Укажите номер монеты"
         if self.branch_mode == "fixed" and not (self.branch or "").strip():
-            out["branch"] = "Выберите или впишите филиал"
-        if self.hours == "own":
-            for name, example in (("at", "10:00"), ("until", "13:00")):
-                try:
-                    parse_at(getattr(self, name) or "")
-                except ValueError:
-                    out[name] = f"Время в виде {example}"
-            if not {"at", "until"} & set(out) and minutes_between(self.at, self.until) <= 0:
-                out["until"] = "Позже начала"
+            out["branch"] = "Выберите филиал"
         if self.mode == "mintage" and not _within(self.max_mintage, 1, 10**7):
             out["max_mintage"] = "Укажите тираж"
         if not _within(self.budget, 0, 10**9):
             out["budget"] = "Укажите сумму или оставьте пустым"
         for name, lo, hi in (("max_age_days", 0, 20000), ("top", 1, 50), ("interval_ms", 1000, 60000),
-                             ("after_first_minutes", 1, 14),
+                             ("after_first_minutes", 1, 14), ("timer", 0, 1440),
                              ("preflight_sec", 0, 1800)):
-            if not _within(getattr(self, name), lo, hi):
+            if not _within(getattr(self, name), lo, hi) and not (name == "top" and self.mode == "pick"):
                 out[name] = f"От {lo} до {hi}"
         return out
+
+    def asks(self) -> dict[int, int]:
+        """{номер: штук} для отмеченных монет, в других режимах пусто."""
+        return {int(i): n for i, n in self.picks.items()} if self.mode == "pick" else {}
+
+    def most(self) -> int:
+        """Сколько разных монет брать."""
+        return len(self.picks) if self.mode == "pick" else self.top
 
     def to_filter(self) -> Filter:
         return Filter(rare_only=self.mode == "rare", max_age_days=self.max_age_days,
                       watch=tuple(self.words()) if self.mode == "name" else (),
                       watch_id=self.watch_id if self.mode == "id" else None,
                       include_app_only=self.include_app_only,
-                      max_circulation=self.max_mintage if self.mode == "mintage" else 0)
+                      max_circulation=self.max_mintage if self.mode == "mintage" else 0,
+                      ids=frozenset(self.asks()))
 
     def to_args(self) -> list[str]:
-        a = [f"--max-age-days={self.max_age_days}", f"--top={self.top}", f"--qty={self.qty}",
+        a = [f"--max-age-days={self.max_age_days}", f"--top={self.most()}", f"--qty={self.qty}",
              f"--interval-ms={self.interval_ms}", f"--after-first-minutes={self.after_first_minutes}",
              f"--preflight-sec={self.preflight_sec}",
              f"--order={self.order}", f"--budget={self.budget}",
              f"--branch-mode={'one' if self.branch_mode == 'fixed' else self.branch_mode}"]
-        own = self.hours == "own"
-        a += [f"--at={self.at.strip()}", f"--until={self.until.strip()}"] if own else ["--shop-hours"]
+        a += ["--shop-hours", f"--timer={self.timer}"]
         if self.mode != "rare":
             a.append("--no-rare-only")
+        a += [f"--pick={i}:{n}" for i, n in self.asks().items()]
         if self.mode == "mintage":
             a.append(f"--max-circulation={self.max_mintage}")
         if self.mode == "name":
@@ -99,8 +102,7 @@ class Settings:
         if self.branch_mode == "fixed":
             a.append(f"--branch={self.branch.strip()}")
         for on, flag in ((self.include_app_only, "--include-app-only"),
-                         (self.skip_preflight, "--skip-preflight"), (self.no_wait and own, "--no-wait"),
-                         (self.keep_on, "--keep-on")):
+                         (self.skip_preflight, "--skip-preflight"), (self.keep_on, "--keep-on")):
             if on:
                 a.append(flag)
         return a
@@ -115,19 +117,25 @@ def from_dict(d) -> Settings:
     base = Settings()
     if not isinstance(d, dict):
         return base
+    if d.get("branch_mode") == "any":       # «свой филиал каждой монете» из прошлых версий
+        d = {**d, "branch_mode": "many"}
+    if str(d.get("branch")).lower().endswith("region"):     # там были области, таких филиалов на сайте нет
+        d = {**d, "branch": ""}
     good = {}
     for f in fields(Settings):
         if f.name in d:
             v, default = d[f.name], getattr(base, f.name)
             if f.name == "watch_id":
                 ok = v is None or type(v) is int
+            elif f.name == "picks":
+                ok = isinstance(v, dict)
+                v = {i: n for i, n in v.items() if str(i).isdigit() and _within(n, 1, MOST_PIECES)} if ok else {}
             else:
                 ok = type(v) is type(default)
             if ok:
                 good[f.name] = v
-    for name, allowed in (("mode", ("rare", "mintage", "name", "id", "any")), ("qty", ("1", "max")),
-                          ("order", ORDERS), ("branch_mode", ("one", "best", "many", "fixed", "any")),
-                          ("hours", ("shop", "own")), ("channel", ("chrome", "msedge"))):
+    for name, allowed in (("mode", ("pick", "rare", "mintage", "name", "id", "any")), ("qty", ("1", "max")),
+                          ("order", ORDERS), ("branch_mode", ("one", "best", "many", "fixed")), ("channel", ("chrome", "msedge"))):
         if good.get(name, getattr(base, name)) not in allowed:
             good.pop(name)
     return replace(base, **good)

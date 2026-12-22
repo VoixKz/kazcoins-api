@@ -227,7 +227,7 @@ def test_best_branch_gets_the_whole_order(kit, shop):
     shop.add_coin(3, branches={"Astana": 2})
     kit.login().run(*MAX, "--branch-mode", "best")
     assert taken(shop) == [(1, "Almaty", 3), (2, "Almaty", 2)]
-    assert kit.state.get("left") == [{"id": 3, "reason": "нет в филиале «Almaty»"}]
+    assert kit.state.get("left") == [{"id": 3, "reason": "нет в филиале «Алматы»"}]
 
 
 def test_maximum_takes_missing_pieces_elsewhere(kit, shop):
@@ -405,6 +405,34 @@ def test_shop_opened_earlier_than_planned(kit, shop, monkeypatch):
     kit.login()
     kit.h.run(sniper.parse_args([*SHOP, "--top", "1"]))
     assert cart(shop) == [(1, "Astana branch")]
+
+
+def test_buys_exactly_the_marked_coins(kit, shop):
+    shop.exact, shop.limit = True, {1: 5, 2: 2, 3: 5}
+    for cid in (1, 2, 3, 4):
+        shop.add_coin(cid, "2026-12-0%d" % cid, {"Astana branch": 9}, quantity=9)
+    kit.login().run("--pick", "1:3", "--pick", "2:7", "--pick", "4:1")
+    assert sorted((c["coin"], c["count"]) for c in shop.cart) == [(1, 3), (2, 2), (4, 1)]
+    assert kit.state.get("limits") == {"1": 5, "2": 2} | {k: v for k, v in kit.state.get("limits").items() if k == "4"}
+
+
+def test_timer_runs_from_launch_and_stops_the_wait(kit, shop, monkeypatch):
+    """Таймер идёт с запуска: магазин так и не открылся, бот остановился сам."""
+    shop.add_coin(1).open = False
+    monkeypatch.setattr(hunt_mod, "shop_start",
+                        lambda now, hours: (now + timedelta(hours=20), "wait", "Магазин откроется завтра"))
+    args = sniper.parse_args([*SHOP, "--timer", "5"])
+    args.timer = 0.05                       # три секунды
+    kit.later(20, "stop")
+    kit.login().h.run(args)
+    assert kit.state.get("message") == "Время таймера вышло, ничего не поймали"
+    assert shop.cart == [] and kit.state.get("timer_until")
+
+
+def test_timer_does_not_interrupt_buying(kit, shop):
+    shop.add_coin(1).add_coin(2)
+    kit.login().h.run(sniper.parse_args([*SHOP, "--timer", "5", "--top", "2"]))
+    assert len(shop.cart) == 2
 
 
 def day(kit, *args):

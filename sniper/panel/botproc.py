@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 
+from kazbot import VERSION
 from kazbot.link import LinkClient
 from kazbot.osutil import home
 
@@ -113,8 +114,9 @@ class BotProc:
         if st and st["stage"] in OVER:
             self._wait_gone(client)
             st = None
+        # Бот от прошлой версии программы не поймёт новых настроек.
         if st and not st["busy"] and st["profile"] and \
-                (st["profile"], st["channel"]) != (s.profile_path(), s.channel):
+                (st["profile"], st["channel"], st["version"]) != (s.profile_path(), s.channel, VERSION):
             client.send("stop")
             self._wait_gone(client)
             st = None

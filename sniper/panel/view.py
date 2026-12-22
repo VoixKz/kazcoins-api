@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from kazbot.plan import BY_STOCK
-from kazbot.schedule import describe_start, minutes_between, next_start, now_almaty, shop_start
+from kazbot.plan import BY_STOCK, city
+from kazbot.schedule import now_almaty, shop_start
 
 from .settings import Settings
 
@@ -68,7 +68,11 @@ def dial(st: dict | None, now: datetime | None = None) -> Dial:
             return Dial(clock(pay), "примерно осталось на оплату",
                         max(1, min(REEDS, math.ceil(pay / 900 * REEDS))), "cart")
         if st["busy"]:
-            start = _left(st, "start_at", now)
+            start, timer = _left(st, "start_at", now), _left(st, "timer_until", now)
+            if timer is not None and st["stage"] in ("opening", "login", "waiting", "searching", "adding"):
+                return Dial(clock(timer), "осталось по таймеру",
+                            max(0, min(REEDS, math.ceil(timer / 60 / st["timer_min"] * REEDS))),
+                            "wait" if start and start > 0 else "search")
             if start and start > 0:
                 lit = math.ceil(start if start <= 60 else start / 60)
                 return Dial(clock(start), "до старта", min(REEDS, lit), "wait")
@@ -86,7 +90,8 @@ def headline(st: dict | None, now: datetime | None = None) -> tuple[str, str]:
         return "Нужна ваша помощь", "Поставьте галочку «Я не робот» в окне Chrome"
     stage = st["stage"]
     text = st["message"]
-    till = f"{datetime.fromisoformat(st['until']):%H:%M}" if st["until"] else ""
+    ends = [datetime.fromisoformat(x) for x in (st["until"], st.get("timer_until")) if x]
+    till = f"{min(ends):%H:%M}" if ends else ""
     if stage == "checkout":
         title = ("Монеты в корзине" if st["added"] else "Проверьте корзину" if st["unsure"] else
                  "Поиск закончен")
@@ -100,8 +105,12 @@ def headline(st: dict | None, now: datetime | None = None) -> tuple[str, str]:
     if stage == "waiting":
         title = st["start_text"] or title
         text = text or "Chrome не закрывайте. Компьютер сам не уснёт, но крышку ноутбука не опускайте"
+        if st.get("timer_until"):
+            text = f"До открытия {clock(_left(st, 'start_at', now) or 0)}. {text}"
+    if not st["busy"] and stage == "login":
+        text += ". Потом нажмите «Запустить»: без этого бот не ищет"
     if stage == "ready":
-        text = text or "Можно запускать"
+        text = text or "Бот ещё не ищет. Нажмите «Запустить»"
     more = _left(st, "search_until", now)
     if stage in ("searching", "adding") and more is not None and has_cart(st):
         text = f"Остальные монеты ищу ещё {clock(more)}"
@@ -112,20 +121,20 @@ def headline(st: dict | None, now: datetime | None = None) -> tuple[str, str]:
 
 
 def planned_start(s: Settings, now: datetime | None = None, hours: dict | None = None) -> str:
-    """Когда начнётся поиск, если нажать «Запустить» сейчас. hours: часы с сайта магазина."""
+    """Что будет, если нажать «Запустить» сейчас. hours: часы с сайта магазина."""
     now = now or now_almaty()
-    if s.hours == "shop":
-        return shop_start(now, hours)[2] if hours else "Часы работы узнаю на сайте магазина"
-    if s.no_wait:
-        return "Начну сразу"
-    try:
-        minutes = minutes_between(s.at or "", s.until or "")
-        target, kind = next_start(now, s.at, minutes)
-    except (ValueError, TypeError):
-        return ""
-    if minutes <= 0:
-        return ""
-    return "Время уже идёт, начну сразу" if kind == "now" else describe_start(now, target, kind)
+    target, _, text = shop_start(now, hours) if hours else (now, "", "Часы работы узнаю на сайте магазина")
+    if s.errors().get("timer") or not s.timer:
+        return text
+    stop = now + timedelta(minutes=s.timer)
+    if target >= stop:
+        return f"{text}. Но таймер закончится раньше, в {stop:%H:%M}. Увеличьте его в «Дополнительно»"
+    return f"{text}. Таймер остановит бота в {stop:%H:%M}"
+
+
+def where(c: dict) -> str:
+    """Филиалы монеты в корзине."""
+    return ", ".join(map(city, c.get("branches") or [c["branch"]]))
 
 
 def cart_total(st: dict) -> tuple[str, str]:
@@ -137,8 +146,17 @@ def cart_total(st: dict) -> tuple[str, str]:
     if len(branches) < 2:
         return total, ""
     main = st.get("branch") or branches[0]
-    return total, (f"Филиалов: {len(branches)}, это разные заказы. Начните с «{main}», там больше всего. "
+    return total, (f"Филиалов: {len(branches)}, это разные заказы. Начните с «{city(main)}», там больше всего. "
                    "Если сайт не даст оплатить всё вместе, уберите из корзины остальные филиалы")
+
+
+def picks_total(s: Settings, coins: list[dict]) -> str:
+    """Сколько отмечено в каталоге и на какую сумму."""
+    if not s.picks:
+        return ""
+    price = {str(c.get("id")): c.get("price") for c in coins}
+    cost = sum(n * (price.get(i) or 0) for i, n in s.picks.items())
+    return f"Отмечено монет: {len(s.picks)}, всего {sum(s.picks.values())} шт. на {money(cost)}"
 
 
 LIMITS_NOTE = ("Точный лимит сайт показывает только после входа. Здесь обычные: золото и серебро 2, "
@@ -150,13 +168,15 @@ def plan_total(plan, s: Settings) -> tuple[str, str]:
     if not plan.steps:
         return "", ""
     text = f"Всего {plan.pieces} шт. примерно на {money(plan.cost)}"
-    guess = LIMITS_NOTE if s.qty == "max" else ""
+    guess = LIMITS_NOTE if s.qty == "max" or s.mode == "pick" else ""
     if s.branch_mode in BY_STOCK:
         if not plan.branches:
             return text, "Сайт не сказал, в каких филиалах есть монеты. Бот возьмёт первый доступный"
-        text += f". Филиал: {plan.branches[0]}"
+        text += f". Филиал: {city(plan.branches[0])}"
         if len(plan.branches) > 1:
-            text += f", недостающее: {', '.join(plan.branches[1:])}"
+            text += f", недостающее: {', '.join(map(city, plan.branches[1:]))}"
+    elif s.branch_mode == "fixed":
+        text += f". Филиал: {city(s.branch)}"
     return text, guess
 
 

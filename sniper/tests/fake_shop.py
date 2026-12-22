@@ -138,8 +138,6 @@ class FakeShop:
                                                 "close_time": shop.closes}})
                 if path == "/api/release-plans/soon-on-sale":
                     return self.reply({"data": []})
-                if path == "/api/cities":
-                    return self.reply({"data": [{"id": 1, "name": "Astana"}, {"id": 2, "name": "Almaty"}]})
                 if path.startswith("/api/cart/v2/calculate/order/limit/"):
                     return self.reply({"data": {"limit": shop.limit_of(int(path.rsplit("/", 1)[1]))}}
                                       if self.logged else {}, 200 if self.logged else 401)

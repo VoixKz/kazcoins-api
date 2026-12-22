@@ -56,30 +56,33 @@ def day_time(now: datetime, text) -> datetime | None:
 
 
 def shop_start(now: datetime, hours: dict | None) -> tuple[datetime, str, str]:
-    """(время старта, "wait" | "now", пояснение) по часам, которые отдал сайт магазина."""
-    if hours and hours.get("status"):
+    """(время старта, "wait" | "now", пояснение) по часам, которые отдал сайт магазина.
+    Своих часов у бота нет: если сайт их не назвал, поиск начинается сразу и ждёт открытия сам."""
+    if not hours:
+        return now, "now", "Сайт пока не сказал часы работы, проверяю дальше"
+    if hours.get("status"):
         ends = day_time(now, hours.get("close_time"))
         return now, "now", "Магазин открыт" + (f" до {ends:%H:%M}" if ends and ends > now else "") + ", начинаю сразу"
-    at, until = (str((hours or {}).get(k) or usual)[:5]
-                 for k, usual in (("start_time", "10:00"), ("close_time", "13:00")))
+    closed = "Магазин сейчас закрыт, начну, как только откроется"
     try:
+        at, until = (str(hours.get(k))[:5] for k in ("start_time", "close_time"))
         target, kind = next_start(now, at, max(0, minutes_between(at, until) - 1))
     except ValueError:
-        target, kind = next_start(now, "10:00", 179)
+        return now, "now", closed
     if kind == "now":
-        return target, kind, "Магазин сейчас закрыт, начну, как только откроется"
-    return target, kind, describe_start(now, target, kind)
+        return target, kind, closed
+    return target, kind, f"Магазин откроется {_day(now, target)} в {target:%H:%M}, начну сам"
 
 
 def describe_start(now: datetime, target: datetime, kind: str) -> str:
     if kind == "now":
         return "Время старта прошло, начинаю сейчас"
+    return f"Старт {_day(now, target)} в {target:%H:%M}"
+
+
+def _day(now: datetime, target: datetime) -> str:
     days = (target.date() - now.date()).days
-    if days == 0:
-        day = "сегодня"
-    elif days == 1:
-        day = "завтра"
-    else:
-        name = WEEKDAYS[target.weekday()]
-        day = ("во " if name == "вторник" else "в ") + name
-    return f"Старт {day} в {target:%H:%M}"
+    if days < 2:
+        return "завтра" if days else "сегодня"
+    name = WEEKDAYS[target.weekday()]
+    return ("во " if name == "вторник" else "в ") + name

@@ -44,6 +44,7 @@ def build(s: Settings) -> str:
         "Настройки: " + json.dumps(asdict(s), ensure_ascii=False),
         "", "Лог:", _tail(logs[-1], 3000) if logs else "(пусто)",
         "", "Вывод бота:", _tail(home() / "bot-output.log", 200),
+        "", "Вывод пульта:", _tail(home() / "pult-output.log", 100),
     ]
     return redact("\n".join(parts))
 

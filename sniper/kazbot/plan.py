@@ -46,6 +46,19 @@ def _norm(name: str) -> str:
     return " ".join(w for w in words if w not in ("branch", "филиал", "филиалы"))
 
 
+CITIES = {"aktau": "Актау", "aktobe": "Актобе", "almaty": "Алматы", "astana": "Астана", "atyrau": "Атырау",
+          "karaganda": "Караганда", "kokshetau": "Кокшетау", "kostanay": "Костанай", "kyzylorda": "Кызылорда",
+          "pavlodar": "Павлодар", "petropavlovsk": "Петропавловск", "semey": "Семей", "shymkent": "Шымкент",
+          "taldykorgan": "Талдыкорган", "taraz": "Тараз", "turkistan": "Туркестан", "uralsk": "Уральск",
+          "ust-kamenogorsk": "Усть-Каменогорск", "zhezkazgan": "Жезказган"}
+
+
+def city(name: str) -> str:
+    """'Akmola branch (Kokshetau)' -> 'Кокшетау'. Незнакомый филиал остаётся как на сайте."""
+    inside = re.search(r"\(([^)]+)\)", name)
+    return CITIES.get((inside.group(1) if inside else _norm(name)).strip().casefold(), name)
+
+
 def find_branch(name: str, names: list[str]) -> str | None:
     """Тот же филиал среди names. Каталог и страница могут называть его чуть по-разному."""
     want = _norm(name)
@@ -81,10 +94,16 @@ def usual_limit(coin: dict) -> int:
     return 10 if metal.strip() else 1
 
 
-def wanted(coin: dict, want_max: bool, limits: dict[int, int]) -> int:
-    """Сколько штук хотим, если филиал не важен."""
+def wanted(coin: dict, want_max: bool, limits: dict[int, int], asks: dict[int, int] | None = None) -> int:
+    """Сколько штук хотим, если филиал не важен. asks: сколько просили этой монеты, 0 = до лимита."""
     limit = limits.get(coin["id"])
-    if not want_max:
+    ask = (asks or {}).get(coin["id"])
+    if ask:
+        # Обычный лимит здесь не указ: просили больше, значит, пусть решает сайт.
+        have = number(coin.get("quantity")) or 1
+        n = ask if limit is None else min(ask, limit)
+        return min(n, have) if have > 1 else n
+    if ask is None and not want_max:
         return 1 if limit is None else min(limit, 1)
     if limit is None:
         limit = usual_limit(coin)
@@ -143,11 +162,11 @@ def _last_place(step: Step, stock) -> int:
 
 def make(coins: list[dict], order: str, top: int, want_max: bool, mode: str, budget: int = 0,
          limits: dict[int, int] | None = None, stock: dict[int, dict[str, int]] | None = None,
-         used: list[str] | None = None) -> Plan:
+         used: list[str] | None = None, asks: dict[int, int] | None = None) -> Plan:
     """
     coins уже подходят под настройки. limits: лимит на человека, вместо неизвестного обычный.
     stock: {номер: {филиал: штук}}. Если там только 0 и 1, это «нет» и «есть», а не штуки.
-    used: филиалы, из которых монеты уже в корзине.
+    used: филиалы, из которых монеты уже в корзине. asks: сколько штук просили, {номер: штук}.
 
     best: один филиал, где наберётся больше всего штук.
     many: общее число штук наибольшее; главный филиал тот, где их больше всего,
@@ -161,7 +180,7 @@ def make(coins: list[dict], order: str, top: int, want_max: bool, mode: str, bud
     unknown = [c for c in coins if c["id"] not in stock] if known else list(coins)
 
     def want(c):
-        return wanted(c, want_max, limits)
+        return wanted(c, want_max, limits, asks)
 
     plan = Plan(left={c["id"]: "лимит на человека исчерпан" for c in coins if want(c) <= 0})
     picked: list = []
@@ -182,7 +201,7 @@ def make(coins: list[dict], order: str, top: int, want_max: bool, mode: str, bud
         plan.steps = [Step(c, n, (main,)) for c, n in picked]
         for c in known:
             if want(c) > 0 and not stock[c["id"]].get(main):
-                why[c["id"]] = f"нет в филиале «{main}»"
+                why[c["id"]] = f"нет в филиале «{city(main)}»"
     elif known:
         picked, why = _fit(known, order, top, budget,
                            lambda c: min(want(c), sum(stock[c["id"]].values())))

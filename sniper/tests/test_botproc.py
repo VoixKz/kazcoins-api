@@ -18,7 +18,7 @@ def env(shop, tmp_path, monkeypatch):
     for k, v in (("KAZCOINS_HOME", tmp_path / "home"), ("KAZCOINS_API", shop.url),
                  ("KAZCOINS_SITE", shop.url)):
         monkeypatch.setenv(k, str(v))
-    yield Settings(profile=str(tmp_path / "profile"), no_wait=True, skip_preflight=True, top=1)
+    yield Settings(profile=str(tmp_path / "profile"), skip_preflight=True, top=1)
     c = LinkClient.read()
     if c and c.state():
         os.kill(c.pid, 15)

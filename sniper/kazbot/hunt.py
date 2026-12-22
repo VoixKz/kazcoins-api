@@ -21,7 +21,7 @@ TRY_AGAIN_S = 120           # после трёх неудач монету пр
 RUSH_S = 600                # первые минуты каталог проверяем часто, потом реже
 CALM_MS = 5000
 HOURS_S = 30                # как часто узнавать, открыт ли магазин
-HOURS_WAIT_S = 60           # то же, пока ждём старта
+HOURS_WAIT_S = 20           # то же, пока магазин закрыт: он может открыться раньше
 CART_PATH = "/en/cart"
 
 LOGIN_TEXT = "Войдите через ЭЦП в окне Chrome"
@@ -49,7 +49,7 @@ class CannotOpen(Exception):
 def make_filter(o) -> Filter:
     return Filter(rare_only=o.rare_only, max_age_days=o.max_age_days, watch=tuple(o.watch),
                   watch_id=o.watch_id, include_app_only=o.include_app_only,
-                  max_circulation=o.max_circulation)
+                  max_circulation=o.max_circulation, ids=frozenset(o.pick))
 
 
 def coin_card(c: dict) -> dict:
@@ -83,6 +83,7 @@ class Hunt:
     def _reset(self):
         self.done: list[dict] = []          # монеты из прошлых корзин этого запуска
         self.no_money = False
+        self.timer: datetime | None = None  # когда остановиться по таймеру от запуска
         self.deadline: datetime | None = None
         self.by_shop = False                # работаем, пока открыт магазин, а не до deadline
         self.is_open: bool | None = None
@@ -288,6 +289,10 @@ class Hunt:
         self.state.update(busy=True)
         now = now_almaty()
         self.by_shop = o.shop_hours
+        if o.timer:                          # идёт с нажатия «Запустить», даже если магазин закрыт
+            self.timer = now + timedelta(minutes=o.timer)
+            self.state.update(timer_until=self.timer.isoformat(), timer_min=o.timer)
+            log(f"таймер на {o.timer} мин, до {self.timer:%H:%M:%S}")
         if self.by_shop:
             target, _, text = shop_start(now, self._look_hours())
         else:
@@ -309,7 +314,7 @@ class Hunt:
         finally:
             self.awake.off()
         if not self.has_cart and not self.done:
-            text = ("Магазин закрылся" if self.by_shop and self._over() else "Поиск закончен") + ", ничего не поймали"
+            text = f"{self._why_over() if self._over() else 'Поиск закончен'}, ничего не поймали"
             self.state.update(stage="finished", busy=False, message=text)
             notify("kazcoins", text)
 
@@ -333,12 +338,19 @@ class Hunt:
     def _over(self) -> bool:
         """Время работы вышло. Если магазин закрылся раньше своих часов, ждём: может, откроется."""
         now = now_almaty()
+        if self.timer and now >= self.timer:
+            return True
         if not self.by_shop:
             return self.deadline is not None and now >= self.deadline
         silent = time.time() - self.hours_ok > 600
         if self.closes is None:
             return self.is_open is False and self.was_open
         return now >= self.closes and (not self.is_open or silent)
+
+    def _why_over(self) -> str:
+        if self.timer and now_almaty() >= self.timer:
+            return "Время таймера вышло"
+        return "Магазин закрылся" if self.by_shop else "Время поиска вышло"
 
     def _round(self, o, target: datetime) -> bool:
         """От поиска до оплаты. True, если после оплаты надо искать дальше."""
@@ -388,7 +400,7 @@ class Hunt:
                 if self.is_open:
                     log("магазин открылся раньше")
                     return
-            if left <= 0:
+            if left <= 0 or (self.timer and now_almaty() >= self.timer):
                 return
             self.pump(int(max(5, min(200, left * 1000))))
 
@@ -460,7 +472,7 @@ class Hunt:
         budget = max(1, o.budget - self.spent) if o.budget else 0
         p = plan.make(found, o.order, self._room(o), o.qty == "max",
                       "one" if o.branch else o.branch_mode, budget, self.cart.limits,
-                      {} if self.blind else self.stock, self.used)
+                      {} if self.blind else self.stock, self.used, o.pick)
         text = (f"разных монет {len(p.steps)}, штук {p.pieces}, на {p.cost} ₸, "
                 f"филиалы: {', '.join(p.branches)}")
         if p.branches and p.steps and text != self._told_plan:
@@ -526,7 +538,7 @@ class Hunt:
 
             found = pick(coins, flt, now_almaty().date(), soon, exclude=self.closed)
             first = plan.arrange(found, o.order,
-                                 lambda c: plan.wanted(c, o.qty == "max", self.cart.limits))
+                                 lambda c: plan.wanted(c, o.qty == "max", self.cart.limits, o.pick))
             fresh = [c for c in first[:self._room(o)] if c["id"] not in self.announced]
             if fresh:
                 self.announced.update(c["id"] for c in fresh)
@@ -557,7 +569,7 @@ class Hunt:
                 return
             pause = o.interval_ms if time.time() < rush_end else max(o.interval_ms, CALM_MS)
             self.pump(int(max(300, pause * random.uniform(1.0, 1.3))))
-        log("магазин закрылся" if self.by_shop else "время поиска вышло")
+        log(self._why_over().lower())
 
     def _try(self, step: plan.Step, o) -> bool:
         """False, если сейчас нельзя купить вообще ничего."""
@@ -569,12 +581,15 @@ class Hunt:
             cap = (o.budget - self.spent) // price if price else 0
             if cap <= 0:
                 return True                  # предыдущие монеты забрали больше, чем рассчитывали
+        ask = o.pick.get(cid)                # сколько штук просили, 0 = до лимита
+        if ask:
+            cap = ask if cap is None else min(ask, cap)
         name = coin.get("name") or f"#{cid}"
         self.state.update(stage="adding")
         single = o.branch_mode in ("one", "best")
         places = () if self.blind else step.places
         pinned = self.branch if single and not places else None
-        r = add_to_cart(self._work_page(), coin, o.qty == "max", o.branch or pinned, self.pump, self.hold,
+        r = add_to_cart(self._work_page(), coin, o.qty == "max" or ask is not None, o.branch or pinned, self.pump, self.hold,
                         self.cart, on_captcha=lambda on: self.state.update(captcha=on),
                         places=places, several=o.branch_mode == "many", cap=cap)
 
@@ -625,7 +640,8 @@ class Hunt:
                     notify("kazcoins", f"Не нашёл кнопку «В корзину» у монеты #{cid}. "
                                        "Добавьте её вручную, я ищу дальше")
         self.state.update(added=self.added, failed=list(self.failed.values()),
-                          branch=self.branch or o.branch, unsure=self.unsure)
+                          branch=self.branch or o.branch, unsure=self.unsure,
+                          limits={str(i): n for i, n in self.cart.limits.items()})
         return True
 
     def _fail(self, coin: dict, reason: str):

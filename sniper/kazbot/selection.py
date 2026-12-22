@@ -14,6 +14,7 @@ class Filter:
     watch_id: int | None = None
     include_app_only: bool = False
     max_circulation: int = 0            # 0 = тираж не важен
+    ids: frozenset[int] = frozenset()   # только эти монеты, пусто = любые
 
 
 def _prod_date(coin: dict) -> date | None:
@@ -26,7 +27,10 @@ def _prod_date(coin: dict) -> date | None:
 def reject_reason(coin: dict, flt: Filter, today: date, soon: set[int],
                   need_stock: bool = True) -> str | None:
     """None, если монета подходит. Иначе короткая причина для человека."""
-    if flt.watch_id is not None:
+    if flt.ids:
+        if coin.get("id") not in flt.ids:
+            return "не отмечена"
+    elif flt.watch_id is not None:
         if coin.get("id") != flt.watch_id:
             return "другой номер"
     elif flt.watch:
