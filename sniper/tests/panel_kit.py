@@ -31,7 +31,7 @@ class PanelProc:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}/"
-        self.out = open(self.home / "pult.log", "a")
+        self.out = open(self.home / "pult.log", "a", encoding="utf-8")
         program = [EXE] if EXE else [sys.executable, str(PULT)]
         self.proc = subprocess.Popen([*program, "--web", "--no-show", "--port", str(port)],
                                      env=self.env, stdout=self.out, stderr=self.out)
@@ -41,7 +41,7 @@ class PanelProc:
                 if s.connect_ex(("127.0.0.1", port)) == 0:
                     return self
             time.sleep(0.1)
-        raise AssertionError((self.home / "pult.log").read_text())
+        raise AssertionError((self.home / "pult.log").read_text(encoding="utf-8"))
 
     def stop(self):
         if self.proc:

@@ -48,9 +48,9 @@ def test_key_file_is_private(server, tmp_path):
 def test_stale_file(tmp_path, monkeypatch):
     monkeypatch.setenv("KAZCOINS_HOME", str(tmp_path))
     assert LinkClient.find() is None
-    (tmp_path / "bot.json").write_text('{"port": 9, "key": "x", "pid": 1}')
+    (tmp_path / "bot.json").write_text('{"port": 9, "key": "x", "pid": 1}', encoding="utf-8")
     assert LinkClient.find() is None
-    (tmp_path / "bot.json").write_text("мусор")
+    (tmp_path / "bot.json").write_text("мусор", encoding="utf-8")
     assert LinkClient.find() is None
 
 

@@ -67,7 +67,7 @@ def test_defaults_and_builtins_are_valid():
 
 @pytest.mark.parametrize("text", ["", "{", "[]", '{"last": 5}', '{"last": {"top": "много", "mode": "?"}}'])
 def test_broken_file_gives_defaults(tmp_path, text):
-    (tmp_path / "settings.json").write_text(text)
+    (tmp_path / "settings.json").write_text(text, encoding="utf-8")
     store = Store(tmp_path)
     assert store.load() == Settings()
     store.save(Settings(top=3))
@@ -87,7 +87,7 @@ def test_presets(tmp_path):
         store.delete_preset("5 свежих")
     store.delete_preset("Моя")
     assert "Моя" not in store.names() and store.load().top == 1
-    assert json.loads((tmp_path / "settings.json").read_text())
+    assert json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("line", [

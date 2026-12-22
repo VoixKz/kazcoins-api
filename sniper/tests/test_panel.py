@@ -12,7 +12,7 @@ from panel_kit import PanelProc
 def panel(shop, tmp_path):
     shop.auto_login = True
     p = PanelProc(shop, tmp_path)
-    (p.home / "settings.json").write_text(json.dumps({"last": {"profile": p.profile, "top": 2, "keep_on": False}}))
+    (p.home / "settings.json").write_text(json.dumps({"last": {"profile": p.profile, "top": 2, "keep_on": False}}), encoding="utf-8")
     yield p
     p.close()
 
@@ -100,7 +100,7 @@ def test_settings_presets_and_rehearsal(shop, panel, page):
     panel.start()
     page.goto(panel.url)
     expect(page.get_by_label("Разных монет")).to_have_value("7")
-    saved = json.loads((panel.home / "settings.json").read_text())
+    saved = json.loads((panel.home / "settings.json").read_text(encoding="utf-8"))
     assert saved["last"]["top"] == 7 and "Мой набор" in json.dumps(saved, ensure_ascii=False)
 
 
@@ -120,7 +120,7 @@ def choose(page, label, option):
 def test_whole_day_while_the_shop_is_open(shop, panel, page):
     """Собрал, человек оплатил, бот ищет дальше сам. Потом кнопкой."""
     (panel.home / "settings.json").write_text(json.dumps({"last": {
-        "profile": panel.profile, "after_first_minutes": 1}}))
+        "profile": panel.profile, "after_first_minutes": 1}}), encoding="utf-8")
     shop.closes = "23:59:00"
     shop.add_coin(901, "2026-10-01", name="ALPHA")
     panel.start()
@@ -161,7 +161,7 @@ def test_maximum_preset_from_test_to_cart(shop, panel, page):
     expect(page.get_by_text("Точный лимит сайт показывает только после входа")).to_be_visible()
     button(page, "Закрыть").click()
     assert shop.cart == []
-    saved = json.loads((panel.home / "settings.json").read_text())["last"]
+    saved = json.loads((panel.home / "settings.json").read_text(encoding="utf-8"))["last"]
     assert saved["branch_mode"] == "many" and saved["profile"] == panel.profile and saved["keep_on"] is False
 
     page.get_by_label("Разных монет").fill("2")
