@@ -48,7 +48,7 @@ def main():
     ap.add_argument("--no-show", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
-    from panel.window import can_open, guard_close
+    from panel.window import can_open, fit_screen, guard_close
     if not args.web and not can_open():
         close_splash()
         sys.exit(1)
@@ -68,6 +68,8 @@ def main():
     app.native.on("shown", close_splash)
     app.native.start_args.update(func=guard_close, localization=WORDS)
     app.native.window_args.update(min_size=(720, 600), background_color="#EDF0F2")
+    if WINDOWS:
+        app.native.window_args.update(fit_screen())
     ui.run(native=True, window_size=(1180, 820), **common)
 
 

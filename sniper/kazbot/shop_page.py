@@ -246,11 +246,13 @@ def press_plus(row: dict, pump: Callable[[int], None]) -> bool:
         if not row["plus"].is_enabled():
             return False
         before = picked_in(row)
-        row["plus"].click(timeout=2000)
+        row["plus"].click(timeout=4000)
     except Exception:
         return False
+    # Первую штуку сайт даёт всегда, молчит только медленная страница. Дальше молчание значит лимит.
+    patience = 8 if before else 40
     end, still = time.time() + PLUS_WAIT_S, 0
-    while time.time() < end and still < 8:
+    while time.time() < end and still < patience:
         pump(60)
         try:
             if picked_in(row) > before:

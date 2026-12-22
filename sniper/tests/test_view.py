@@ -9,7 +9,7 @@ from kazbot import plan
 from kazbot.schedule import ALMATY
 from panel import report, view
 from panel.settings import Settings
-from panel.window import close_question
+from panel.window import close_question, place
 
 NOW = datetime(2026, 12, 22, 9, 0, tzinfo=ALMATY)
 
@@ -171,3 +171,16 @@ def test_plan_total():
     p = plan.make(coins, "new", 5, True, "many", limits={1: 5})
     assert "не сказал" in view.plan_total(p, s)[1]
     assert view.plan_total(plan.Plan(), s) == ("", "")
+
+
+@pytest.mark.parametrize("area, dpi, size, at", [
+    ((0, 0, 1920, 1040), 96, (1180, 820), (370, 110)),
+    ((0, 0, 1366, 728), 96, (1180, 712), (93, 8)),
+    ((0, 0, 1366, 720), 120, (1076, 560), (8, 8)),              # ноутбук с масштабом 125%
+    ((0, 0, 1024, 720), 96, (1008, 704), (8, 8)),
+    ((60, 0, 1920, 1080), 96, (1180, 820), (400, 130)),         # панель задач слева
+])
+def test_window_fits_the_screen(area, dpi, size, at):
+    p = place(area, dpi)
+    assert ((p["width"], p["height"]), (p["x"], p["y"])) == (size, at)
+    assert p["min_size"][0] <= size[0] and p["min_size"][1] <= size[1]

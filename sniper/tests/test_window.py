@@ -49,13 +49,20 @@ def test_own_window_opens_shows_the_catalogue_and_closes(shop, tmp_path):
     for i in range(12):
         shop.add_coin(700 + i, "2026-10-22", {"Astana branch": 3}, name=f"MONETA {i}", price=41000)
     p = PanelProc(shop, tmp_path)
-    program = [EXE] if EXE else ["cmd", "/c", str(PULT.with_name("START.bat"))]
+    # Как двойной клик: программа не получает чужого вывода и пишет в свой файл.
+    program = ["cmd", "/c", "start", "", EXE] if EXE else ["cmd", "/c", str(PULT.with_name("START.bat"))]
     before = {x.pid for x in psutil.process_iter()}
     subprocess.Popen(program, env=p.env, stdin=subprocess.DEVNULL)
     log = p.home / "pult-output.log"
     try:
         hwnd = until(windows, 120, "окно не открылось")[0]
         ctypes.windll.user32.SetForegroundWindow(hwnd)
+        box, screen = wintypes.RECT(), wintypes.RECT()
+        ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(box))
+        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(screen), 0)
+        sides = [(r.left, r.top, r.right, r.bottom) for r in (box, screen)]
+        assert box.left >= screen.left and box.top >= screen.top and \
+            box.right <= screen.right and box.bottom <= screen.bottom, f"окно не помещается на экран: {sides}"
         turquoise = (0, 104, 122)
 
         def painted():

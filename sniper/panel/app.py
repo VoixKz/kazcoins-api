@@ -103,7 +103,7 @@ class View:
                 self._now()
                 self.basket = ui.element("div").classes("basket")
                 with ui.element("div").classes("w-full"):
-                    self.tabs = ui.tabs(value="coins").props("dense align=left no-caps inline-label")
+                    self.tabs = ui.tabs(value="coins").props("dense align=left :breakpoint=0 no-caps inline-label")
                     with self.tabs:
                         ui.tab("coins", label="Каталог")
                         ui.tab("log", label="Лог")

@@ -46,6 +46,28 @@ def can_open() -> bool:
     return False
 
 
+def place(area: tuple[int, int, int, int], dpi: int = 96) -> dict:
+    """Окно по центру свободной части экрана, на маленьком экране целиком вместе с кнопками.
+
+    area: края в точках экрана, а размеры окна считаются без учёта масштаба Windows.
+    """
+    left, top, right, bottom = (int(v * 96 / dpi) for v in area)
+    width, height = min(1180, right - left - 16), min(820, bottom - top - 16)
+    return dict(width=width, height=height, x=left + (right - left - width) // 2, y=top + (bottom - top - height) // 2,
+                min_size=(min(720, width), min(600, height)))
+
+
+def fit_screen() -> dict:
+    """Размер и место окна на Windows: сама она может поставить его за край экрана."""
+    import ctypes
+    from ctypes import wintypes
+    user32, area = ctypes.windll.user32, wintypes.RECT()
+    if not user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(area), 0):      # экран без панели задач
+        return {}
+    dpi = user32.GetDpiForSystem() if hasattr(user32, "GetDpiForSystem") else 96
+    return place((area.left, area.top, area.right, area.bottom), dpi or 96)
+
+
 def close_question(st: dict | None) -> str | None:
     """Что спросить перед закрытием. None: можно закрывать молча."""
     if not st or not st["busy"] or st["stage"] in OVER:

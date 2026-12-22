@@ -486,8 +486,9 @@ def test_goes_on_after_payment(kit, shop, how):
     assert len(seen["front"]) == 1                            # вкладку с оплатой не тронул
 
 
-@pytest.mark.parametrize("mode, expect", [("one", [3]), ("best", [3]), ("many", [2, 3])])
-def test_next_order_keeps_the_one_branch(kit, shop, mode, expect):
+@pytest.mark.parametrize("mode, expect, minutes", [("one", [3], "0.05"), ("best", [3], "0.05"),
+                                                   ("many", [2, 3], "0.2")])     # две монеты: медленному компьютеру
+def test_next_order_keeps_the_one_branch(kit, shop, mode, expect, minutes):
     """«Один на всё» значит и после оплаты: монету, которая есть только в другом филиале, не берём."""
     shop.add_coin(1, branches={"Astana": 5})
     stage, seen = lambda: kit.state.get("stage"), {}
@@ -501,7 +502,7 @@ def test_next_order_keeps_the_one_branch(kit, shop, mode, expect):
         close_chrome(kit)
     on_hold(kit, [(lambda: stage() == "checkout" and bool(kit.h.cart.count), pay),
                   (lambda: stage() == "checkout" and bool(kit.h.done), second)])
-    day(kit, "--top", "5", "--branch-mode", mode, "--after-first-minutes", "0.05")
+    day(kit, "--top", "5", "--branch-mode", mode, "--after-first-minutes", minutes)
     assert seen["added"] == expect
 
 
