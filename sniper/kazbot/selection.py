@@ -13,6 +13,7 @@ class Filter:
     watch: tuple[str, ...] = ()
     watch_id: int | None = None
     include_app_only: bool = False
+    max_circulation: int = 0            # 0 = тираж не важен
 
 
 def _prod_date(coin: dict) -> date | None:
@@ -45,16 +46,23 @@ def reject_reason(coin: dict, flt: Filter, today: date, soon: set[int],
         if (today - prod).days > flt.max_age_days:
             return "выпущена раньше выбранного срока"
 
+    if flt.max_circulation > 0:
+        made = coin.get("circulation")
+        if not isinstance(made, int) or made <= 0:
+            return "тираж не указан"
+        if made > flt.max_circulation:
+            return "тираж больше выбранного"
+
     if need_stock and (coin.get("quantity") or 0) <= 0:
         return "нет в наличии"
     return None
 
 
-def pick(coins: list[dict], flt: Filter, today: date, soon: set[int], limit: int,
-         exclude=frozenset(), need_stock: bool = True) -> list[dict]:
-    """Подходящие монеты от новых к старым, не больше limit."""
+def pick(coins: list[dict], flt: Filter, today: date, soon: set[int],
+         limit: int | None = None, exclude=frozenset(), need_stock: bool = True) -> list[dict]:
+    """Подходящие монеты от новых к старым, не больше limit. None = все."""
     good = [c for c in coins
             if isinstance(c.get("id"), int) and c["id"] not in exclude
             and reject_reason(c, flt, today, soon, need_stock) is None]
     good.sort(key=lambda c: str(c.get("prod_date") or ""), reverse=True)
-    return good[:max(0, limit)]
+    return good if limit is None else good[:max(0, limit)]

@@ -33,7 +33,8 @@ class BotState:
     def reset(self):
         self.update(stage="opening", message="", problem="", captcha=False,
                     start_at=None, start_text="", search_until=None, cart_until=None,
-                    branch=None, unsure=False, found=[], added=[], failed=[])
+                    branch=None, unsure=False, found=[], added=[], failed=[], left=[],
+                    done=[], can_go_on=False, until=None)
 
     def update(self, **kw):
         with self._lock:

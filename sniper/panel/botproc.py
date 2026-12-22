@@ -62,7 +62,7 @@ class BotProc:
         return st
 
     def _force_stop(self, st: dict):
-        if self._stop_at is None or st["added"] or st["unsure"] or st["stage"] in OVER:
+        if self._stop_at is None or st["added"] or st["unsure"] or st["done"] or st["stage"] in OVER:
             return
         wait = STOP_WAIT_ADDING_S if st["stage"] == "adding" else STOP_WAIT_S
         if time.time() - self._stop_at > wait:
@@ -97,6 +97,12 @@ class BotProc:
         client = self._client or LinkClient.find()
         if client:
             client.send("checkout")
+
+    def go_on(self):
+        """Человек оплатил, можно искать дальше."""
+        client = self._client or LinkClient.find()
+        if client:
+            client.send("go_on")
 
     def _ensure(self, s: Settings) -> LinkClient:
         """Работающий бот с нужным профилем. Второго не запускает."""

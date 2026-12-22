@@ -20,6 +20,12 @@ def parse_at(at: str) -> tuple[int, int]:
     return t.hour, t.minute
 
 
+def minutes_between(at: str, until: str) -> int:
+    """'10:00', '13:00' -> 180. Ноль или меньше, если конец не позже начала."""
+    (h1, m1), (h2, m2) = parse_at(at), parse_at(until)
+    return (h2 - h1) * 60 + m2 - m1
+
+
 def next_start(now: datetime, at: str, max_minutes: int) -> tuple[datetime, str]:
     """
     Возвращает (время старта, "wait" | "now").
@@ -38,6 +44,31 @@ def next_start(now: datetime, at: str, max_minutes: int) -> tuple[datetime, str]
     while target.weekday() >= 5:
         target += timedelta(days=1)
     return target, "wait"
+
+
+def day_time(now: datetime, text) -> datetime | None:
+    """'13:00:00' -> сегодня в 13:00. None, если это не время."""
+    try:
+        hh, mm = parse_at(str(text)[:5])
+    except ValueError:
+        return None
+    return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+
+
+def shop_start(now: datetime, hours: dict | None) -> tuple[datetime, str, str]:
+    """(время старта, "wait" | "now", пояснение) по часам, которые отдал сайт магазина."""
+    if hours and hours.get("status"):
+        ends = day_time(now, hours.get("close_time"))
+        return now, "now", "Магазин открыт" + (f" до {ends:%H:%M}" if ends and ends > now else "") + ", начинаю сразу"
+    at, until = (str((hours or {}).get(k) or usual)[:5]
+                 for k, usual in (("start_time", "10:00"), ("close_time", "13:00")))
+    try:
+        target, kind = next_start(now, at, max(0, minutes_between(at, until) - 1))
+    except ValueError:
+        target, kind = next_start(now, "10:00", 179)
+    if kind == "now":
+        return target, kind, "Магазин сейчас закрыт, начну, как только откроется"
+    return target, kind, describe_start(now, target, kind)
 
 
 def describe_start(now: datetime, target: datetime, kind: str) -> str:

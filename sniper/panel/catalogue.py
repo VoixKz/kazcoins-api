@@ -9,6 +9,7 @@ from datetime import datetime
 
 from kazbot import api
 from kazbot.osutil import home
+from kazbot.plan import BY_STOCK, Plan, arrange, make, wanted
 from kazbot.schedule import now_almaty
 from kazbot.selection import pick, reject_reason
 
@@ -27,7 +28,10 @@ class Catalogue:
         self.soon: set[int] = set()
         self.cities: list[str] = []
         self.at: datetime | None = None
+        self.hours: dict | None = None      # часы работы, как их отдаёт сайт
         self.site: str = "unknown"          # unknown | ok | site_down | offline
+        self.stock: dict[int, dict[str, int]] = {}
+        self._asked: tuple = (None, set())  # (каталог, про какие монеты из него уже спросили)
         self._tried = 0.0
         self._file = home() / "catalogue.json"
         try:
@@ -41,6 +45,9 @@ class Catalogue:
     @property
     def problem(self) -> str:
         return PROBLEMS.get(self.site, "")
+
+    def look_hours(self):
+        self.hours = api.working_hours() or self.hours
 
     def wait_s(self) -> int:
         """Сколько секунд до следующего разрешённого запроса."""
@@ -69,14 +76,31 @@ class Catalogue:
 
     def matches(self, s: Settings) -> list[dict]:
         """Что подходит под настройки, даже если монеты сейчас нет в наличии."""
-        return pick(self.coins, s.to_filter(), now_almaty().date(), self.soon, s.top, need_stock=False)
+        good = pick(self.coins, s.to_filter(), now_almaty().date(), self.soon, need_stock=False)
+        return arrange(good, s.order, lambda c: wanted(c, s.qty == "max", {}))[:s.top]
 
-    def rehearsal(self, s: Settings) -> tuple[list[dict], list[tuple[dict, str]]]:
+    def _in_stock(self, s: Settings) -> list[dict]:
+        return pick(self.coins, s.to_filter(), now_almaty().date(), self.soon)
+
+    def learn(self, s: Settings):
+        """Узнаёт для теста, в каких филиалах есть монеты. Про одну монету один раз за каталог."""
+        if self.site != "ok" or s.branch_mode not in BY_STOCK:
+            return
+        if self._asked[0] != self.at:
+            self._asked = self.at, set()
+            self.stock.clear()
+        new = [c["id"] for c in self._in_stock(s) if c["id"] not in self._asked[1]]
+        self.stock.update(api.ask_all(api.branch_stock, new))
+        self._asked[1].update(new)
+
+    def rehearsal(self, s: Settings) -> tuple[Plan, list[tuple[dict, str]]]:
         """(что бот добавил бы прямо сейчас, [(монета, почему нет)])."""
         flt, today = s.to_filter(), now_almaty().date()
-        good = pick(self.coins, flt, today, self.soon, s.top)
-        taken = {c["id"] for c in good}
-        rest = [(c, reject_reason(c, flt, today, self.soon) or f"хватит {s.top}, эта уже лишняя")
+        plan = make(self._in_stock(s), s.order, s.top, s.qty == "max",
+                    "one" if s.branch_mode == "fixed" else s.branch_mode, s.budget, stock=self.stock)
+        taken = {x.coin["id"] for x in plan.steps}
+        rest = [(c, reject_reason(c, flt, today, self.soon) or plan.left.get(c["id"], "не вошла в расчёт"))
                 for c in self.coins if c.get("id") not in taken]
         rest.sort(key=lambda x: str(x[0].get("prod_date") or ""), reverse=True)
-        return good, rest
+        return plan, rest
+

@@ -15,13 +15,17 @@ from kazbot.osutil import find_browser, home
 from . import report, view
 from .botproc import OVER, BotError, BotProc
 from .catalogue import Catalogue
-from .settings import BUILTIN, Settings, Store
+from .settings import ABOUT, BUILTIN, Settings, Store
 
 AGES = {0: "сегодня", 30: "30 дней", 365: "год", 4000: "любое время", -1: "своё число дней"}
-MODES = {"rare": "Новинки и редкие", "name": "По названию", "id": "По номеру",
-         "any": "Любую монету в наличии"}
-BRANCHES = {"one": "Первый доступный, один на всё", "fixed": "Конкретный филиал",
+MODES = {"rare": "Новые, по дате выпуска", "mintage": "Редкие, по тиражу", "name": "По названию",
+         "id": "По номеру", "any": "Все, что есть в наличии"}
+ORDER = {"new": "новые", "mintage": "с малым тиражом", "count": "которых дадут больше", "cheap": "дешёвые"}
+BRANCHES = {"one": "Первый доступный, один на всё", "best": "Где монет больше, один на всё",
+            "many": "Где монет больше, недостающее из других", "fixed": "Конкретный филиал",
             "any": "Свой для каждой монеты"}
+
+HOURS = {"shop": "Всё время, пока магазин открыт", "own": "В свои часы"}
 
 R = 97                                   # радиус насечек монеты
 STEP = 2 * math.pi * R / view.REEDS
@@ -61,6 +65,10 @@ class Panel:
     async def look_around(self):
         self.chrome = bool(find_browser(self.s.channel))
         await run.io_bound(self.cat.refresh)
+        while True:
+            if not self.busy:
+                await run.io_bound(self.cat.look_hours)
+            await asyncio.sleep(60)
 
     @property
     def busy(self) -> bool:
@@ -122,6 +130,7 @@ class View:
             self.drop = self._add(ui.button(icon="delete_outline", on_click=self._delete_preset)
                                   .props('flat dense aria-label="Удалить пресет"'))
             self.drop.set_visibility(False)
+        self.about = ui.label().classes("hint q-mt-xs")
 
     def _what(self):
         s = self.p.s
@@ -138,6 +147,12 @@ class View:
                     'outlined dense hide-bottom-space suffix="дней" aria-label="Сколько дней"')
                 self.age_days.bind_value(s, "max_age_days", forward=lambda v: int(v) if v is not None else None)
                 self._add(self.age_days, "max_age_days")
+            with ui.element("div").classes("pair").bind_visibility_from(s, "mode", value="mintage"):
+                ui.label("Тираж не больше")
+                n = ui.number(value=s.max_mintage, step=100).props(
+                    'outlined dense hide-bottom-space aria-label="Тираж не больше"')
+                n.bind_value(s, "max_mintage", forward=lambda v: int(v) if v is not None else None)
+                self._add(n, "max_mintage")
             self._add(ui.input("Слова из названия", placeholder="FIFA, Olympic")
                       .props("outlined dense hide-bottom-space").classes("w-full")
                       .bind_value(s, "watch").bind_visibility_from(s, "mode", value="name"), "watch")
@@ -145,6 +160,11 @@ class View:
             num.bind_value(s, "watch_id", forward=lambda v: int(v) if v else None)
             num.bind_visibility_from(s, "mode", value="id")
             self._add(num, "watch_id")
+        with ui.element("div").classes("pair q-mt-sm").bind_visibility_from(
+                s, "mode", backward=lambda m: m != "id"):
+            ui.label("Сначала брать")
+            self._add(ui.select(ORDER).props('outlined dense options-dense aria-label="Сначала брать"')
+                      .style("width: 208px").bind_value(s, "order"))
 
     def _how_many(self):
         ui.html('<h2 class="part">Сколько</h2>', sanitize=False)
@@ -153,7 +173,13 @@ class View:
             ui.label("Каждой")
             self._add(ui.radio({"1": "1 штуку", "max": "до лимита"}).props("dense inline")
                       .bind_value(self.p.s, "qty"))
-        self.many_hint = ui.label().classes("hint")
+        with ui.element("div").classes("pair q-mt-sm"):
+            ui.label("Не дороже")
+            n = ui.number(value=self.p.s.budget or None, step=10000, placeholder="без ограничения").props(
+                'outlined dense hide-bottom-space suffix="₸" aria-label="Не дороже"').style("width: 184px")
+            n.bind_value(self.p.s, "budget", forward=lambda v: int(v) if v else 0, backward=lambda v: v or None)
+            self._add(n, "budget")
+        self.many_hint = ui.label().classes("hint q-mt-xs")
 
     def _branch(self):
         s = self.p.s
@@ -165,17 +191,24 @@ class View:
             .props("outlined dense options-dense hide-bottom-space").classes("w-full q-mt-sm") \
             .bind_visibility_from(s, "branch_mode", value="fixed")
         self._add(self.branch, "branch")
-        ui.label("Оплатить одной корзиной не получится").classes("hint") \
-            .bind_visibility_from(s, "branch_mode", value="any")
+        ui.label("Каждый филиал это отдельный заказ. На оплату всех около 15 минут").classes("hint q-mt-xs") \
+            .bind_visibility_from(s, "branch_mode", backward=lambda m: m in ("any", "many"))
 
     def _start(self):
-        ui.html('<h2 class="part">Старт</h2>', sanitize=False)
-        with ui.element("div").classes("pair"):
-            ui.label("По времени Астаны")
-            self._add(ui.input(placeholder="10:00")
-                      .props('outlined dense hide-bottom-space mask="##:##" aria-label="Время старта"')
-                      .bind_value(self.p.s, "at"), "at")
-            self.plan = ui.label().classes("hint")
+        ui.html('<h2 class="part">Когда работать</h2>', sanitize=False)
+        self._add(ui.radio(HOURS).props("dense").classes("gap-1").bind_value(self.p.s, "hours"))
+        with ui.element("div").classes("pair q-mt-sm").bind_visibility_from(self.p.s, "hours", value="own"):
+            ui.label("По Астане")
+            with ui.row().classes("items-center no-wrap gap-2"):
+                for word, field, text, label in (("с", "at", "10:00", "Время старта"),
+                                                 ("до", "until", "13:00", "Время окончания")):
+                    ui.label(word)
+                    self._add(ui.input(placeholder=text)
+                              .props(f'outlined dense hide-bottom-space mask="##:##" aria-label="{label}"')
+                              .style("width: 84px").bind_value(self.p.s, field), field)
+        self.plan = ui.label().classes("hint q-mt-xs")
+        self._add(ui.checkbox("После оплаты искать дальше").bind_value(self.p.s, "keep_on")
+                  .props("dense").classes("q-mt-sm"))
 
     def _more(self):
         s = self.p.s
@@ -183,18 +216,18 @@ class View:
             with ui.column().classes("w-full gap-3 q-pt-sm"):
                 self._number("После первой монеты искать, мин", "after_first_minutes",
                              "На оплату около 15 минут с первой монеты")
-                self._number("Искать не дольше, мин", "max_minutes")
                 self._number("Проверять каталог каждые, мс", "interval_ms", "Не меньше 1000")
                 self._number("Проверка перед стартом, сек", "preflight_sec")
                 self._add(ui.checkbox("Не делать проверку").bind_value(s, "skip_preflight").props("dense"))
-                self._add(ui.checkbox("Не ждать старта, искать сразу").bind_value(s, "no_wait").props("dense"))
+                self._add(ui.checkbox("Не ждать старта, искать сразу").bind_value(s, "no_wait").props("dense")
+                          .bind_visibility_from(s, "hours", value="own"))
                 self._add(ui.checkbox("Пробовать монеты только для мобильного приложения")
                           .bind_value(s, "include_app_only").props("dense"))
                 self._add(ui.radio({"chrome": "Chrome", "msedge": "Edge"}).props("dense inline")
                           .bind_value(s, "channel"))
                 self._add(ui.input("Папка профиля Chrome", placeholder="~/kazcoins-profile")
                           .props("outlined dense").classes("w-full").bind_value(s, "profile"))
-        self.advanced = {"after_first_minutes", "max_minutes", "interval_ms", "preflight_sec"}
+        self.advanced = {"after_first_minutes", "interval_ms", "preflight_sec"}
 
     def _actions(self):
         with ui.element("div").classes("setup-actions"):
@@ -266,20 +299,23 @@ class View:
             self.log_seq = p.bot.log[-1]["seq"]
 
         busy, paying = p.busy, bool(st and st["stage"] == "checkout")
-        if self._changed("busy", (busy, paying)):
+        go_on = paying and st["can_go_on"]
+        if self._changed("busy", (busy, paying, go_on)):
             for c in self.controls:
                 c.set_enabled(not busy)
             self.enter.set_enabled(not busy)
             self.test.set_enabled(not busy)
             self.shell.classes(add="locked" if busy else "", remove="" if busy else "locked")
-            self.go.set_text("Оплатите в Chrome" if paying else "Остановить" if busy else "Запустить")
-            self.go.set_enabled(not paying)
+            self.go.set_text("Искать дальше" if go_on else "Оплатите в Chrome" if paying else
+                             "Остановить" if busy else "Запустить")
+            self.go.set_enabled(go_on or not paying)
             self.go.props("color=ink-2" if busy else "color=primary")
 
-        self.plan.set_text("" if busy else view.planned_start(s))
-        self.many_hint.set_text(f"Это {s.top} разных монет, каждой до лимита. Штук может быть больше"
-                                if s.qty == "max" else "")
-        self.many_hint.set_visibility(s.qty == "max")
+        self.plan.set_text("" if busy else view.planned_start(s, hours=p.cat.hours))
+        endless = s.qty == "max" and not s.budget
+        self.many_hint.set_text("Без суммы может набраться на миллионы тенге. Сколько выйдет, покажет "
+                                "«Тест без покупки»" if endless else "Доставка сюда не входит")
+        self.many_hint.set_visibility(bool(endless or s.budget))
         custom = self.age.value == -1
         self.age_days.set_visibility(custom)
         self.age_hint.set_visibility(self.age.value == 4000)
@@ -294,9 +330,10 @@ class View:
             p.store.save(s)
             self._show_errors(only_clear=True)
             name = self.preset.value
-            if name and p.store.presets().get(name) != s:
-                self.shown["preset"] = None
+            if name and any(now[k] != v for k, v in p.store.fields_of(name).items()):
                 self.preset.set_value(None)
+        self.about.set_text(ABOUT.get(self.preset.value, ""))
+        self.about.set_visibility(self.preset.value in ABOUT)
         self.drop.set_visibility(bool(self.preset.value) and self.preset.value not in BUILTIN)
 
     def _draw_checks(self, st):
@@ -318,15 +355,27 @@ class View:
                     ui.label(text)
 
     def _draw_basket(self, st):
-        cart = view.has_cart(st)
-        self.basket.set_visibility(cart)
-        if not cart or not self._changed("basket", (st["added"], st["unsure"], st["stage"], st["failed"])):
+        cart, done = view.has_cart(st), st["done"] if st else []
+        self.basket.set_visibility(bool(cart or done))
+        if not (cart or done) or not self._changed(
+                "basket", (st["added"], st["unsure"], st["stage"], st["failed"], len(done))):
             return
         self.basket.clear()
         with self.basket:
+            if done:
+                ui.label("Раньше за этот запуск").classes("title")
+                for c in done:
+                    ui.label(f"{c['name']}, {c['qty']} шт., {c['branch']}")
+            if not cart:
+                return
             ui.label("В корзине" if st["added"] else "Возможно, в корзине").classes("title")
             for c in st["added"]:
                 ui.label(f"{c['name']}, {c['qty']} шт., {c['branch']}")
+            total, orders = view.cart_total(st)
+            if total:
+                ui.label(total).classes("text-weight-bold q-mt-xs")
+            if orders:
+                ui.label(orders).classes("q-mt-xs").style("max-width: 62ch")
             if st["unsure"]:
                 for c in st["failed"]:
                     if "проверьте корзину" in c["reason"]:
@@ -341,12 +390,12 @@ class View:
         cat, s = self.p.cat, self.p.s
         if running:
             coins = st["found"]
-            why = {c["id"]: c["reason"] for c in st["failed"]}
+            why = {c["id"]: c["reason"] for c in [*st["left"], *st["failed"]]}
         else:
             coins = [] if s.errors() else cat.matches(s)
             why = {}
         key = (running, self.p.busy, [(c["id"], c.get("quantity"), why.get(c["id"])) for c in coins],
-               cat.at, cat.site, cat.wait_s() > 0)
+               cat.at, cat.site, cat.wait_s() > 0, s.mode)
         if not self._changed("coins", key):
             return
         self.list_box.clear()
@@ -366,6 +415,8 @@ class View:
                     ui.label(f"#{c['id']}").classes("num")
                     with ui.element("div"):
                         ui.label(c.get("name") or "Без названия").classes("name")
+                        if s.mode == "mintage":
+                            ui.label(f"тираж {c.get('circulation')}").classes("hint")
                         if why.get(c["id"]):
                             ui.label(why[c["id"]]).classes("hint")
                     ui.label(view.day(c.get("prod_date"))).classes("date")
@@ -385,10 +436,10 @@ class View:
             self.p.s.max_age_days = 90
 
     def _apply_preset(self, e):
-        s = self.p.store.presets().get(e.value) if e.value else None
-        if s is None:
+        changes = self.p.store.fields_of(e.value) if e.value else {}
+        if not changes:
             return
-        for name, value in asdict(s).items():
+        for name, value in changes.items():
             setattr(self.p.s, name, value)
         self.age.set_value(self._age_choice())
         self._show_errors(only_clear=True)
@@ -449,7 +500,10 @@ class View:
         await self._command(self.p.bot.login, replace(self.p.s))
 
     async def _go(self):
-        if self.p.busy:
+        st = self.p.bot.last
+        if st and st["stage"] == "checkout":
+            await self._command(self.p.bot.go_on, launch=False)
+        elif self.p.busy:
             await self._command(self.p.bot.stop, launch=False)
         elif self._show_errors():
             await self._command(self.p.bot.start, replace(self.p.s))
@@ -463,21 +517,31 @@ class View:
     async def _rehearse(self):
         if not self._show_errors():
             return
-        await run.io_bound(self.p.cat.refresh)
+        self.test.props(add="loading")
+        try:
+            await run.io_bound(self.p.cat.refresh)
+            await run.io_bound(self.p.cat.learn, replace(self.p.s))
+        finally:
+            self.test.props(remove="loading")
         if not self.p.cat.coins:
             ui.notify(self.p.cat.problem or "Каталог не загрузился", type="negative")
             return
-        good, rest = self.p.cat.rehearsal(self.p.s)
+        plan, rest = self.p.cat.rehearsal(self.p.s)
+        total, unknown = view.plan_total(plan, self.p.s)
         with ui.dialog() as dlg, ui.card().style("width: 640px; max-width: 94vw; max-height: 84vh"):
             ui.label("Тест без покупки").classes("text-h6")
             ui.label(f"По каталогу от {self.p.cat.at:%d.%m, %H:%M}. Ничего не добавлено в корзину").classes("hint")
             with ui.element("div").classes("w-full").style("overflow-y: auto"):
-                ui.label(f"Бот добавил бы: {len(good)}").classes("text-weight-bold q-mt-sm")
-                for c in good:
+                ui.label(f"Бот добавил бы: {len(plan.steps)}").classes("text-weight-bold q-mt-sm")
+                for text in (total, unknown):
+                    if text:
+                        ui.label(text).classes("q-mb-xs")
+                for step in plan.steps:
+                    c = step.coin
                     with ui.element("div").classes("coin-row plain"):
                         ui.label(f"#{c['id']}").classes("num")
                         ui.label(c.get("name") or "Без названия").classes("name")
-                        ui.label(f"выпуск {view.day(c.get('prod_date'))}").classes("why")
+                        ui.label(f"{step.count} шт. по {view.money(c.get('price'))}").classes("why")
                 ui.label(f"Пропустил бы: {len(rest)}").classes("text-weight-bold q-mt-md")
                 for c, why in rest:
                     with ui.element("div").classes("coin-row plain"):

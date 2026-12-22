@@ -7,40 +7,69 @@ import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# Ведёт себя как настоящая страница монеты (по её коду от 22.12.2026): надпись на кнопке прячется
+# в узком окне, лимит виден только в окне выбора филиала, «+» есть и там, где монеты нет,
+# а со второй штуки страница спрашивает у сайта, хватает ли монет.
 COIN_PAGE = """<!doctype html><meta charset=utf-8><title>Coin</title>
-<h1>%(name)s</h1><p>Limit %(limit)s pcs.</p>
+<style>.t{display:none} @media(min-width:1600px){.t{display:inline}}</style>
+<h1>%(name)s</h1>
 <table><tbody><tr><td>Metal</td><td>Silver</td></tr><tr><td>Weight</td><td>31 g</td></tr></tbody></table>
-<button onclick="openModal()">To Basket</button>
-<a href="/en/checkout">Checkout</a>
-<div id=root></div>
+<div id=buy></div><div id=root></div>
+<h2>See also</h2><button>i</button><button>Buy now</button>
 <script>
-const ID=%(id)s, ROWS=%(rows)s, MODE=%(mode)s;
-const n={};
-function openModal(){ setTimeout(()=>{ document.getElementById('root').innerHTML =
- '<div class="ant-modal-wrap"><div class="ant-modal"><table><tbody>'+ROWS.map((r,i)=>
- `<tr><td>${r.name}</td><td><button onclick="plus(${i},-1)">-</button><b id=q${i}>0</b>`+
- (r.stock?`<button onclick="plus(${i},1)">+</button>`:`<button disabled>+</button>`)+`</td></tr>`).join('')+
- '</tbody></table><div class="ant-modal-footer"><button>Cancel</button>'+
- '<button class="ant-btn-primary" onclick="add()">Add to cart</button></div></div></div>'; },150); }
-function plus(i,d){ n[i]=(n[i]||0)+d; document.getElementById('q'+i).textContent=n[i]; }
+const ID=%(id)s, MODE=%(mode)s, OPEN=%(open)s, IN_CART=%(in_cart)s;
+let ROWS=[], LIMIT=0, busy=-1; const n={};
+if(OPEN) document.getElementById('buy').innerHTML = `<button onclick="toBasket()">i<span class=t>`+
+ (IN_CART?'Added To Basket':'To Basket')+'</span></button><button>Buy now</button>';
+async function ask(url, body){
+ const r=await fetch(url, body?{method:'POST',body:JSON.stringify(body)}:{});
+ if(r.status===401){ location='/en/login'; await new Promise(()=>{}); }
+ return r; }
+async function toBasket(){
+ if(IN_CART){ location='/en/cart'; return; }
+ if(!document.cookie.includes('access_token')){ location='/en/login?redirect=/catalog/'+ID; return; }
+ const [l,q]=await Promise.all([ask('/api/cart/v2/calculate/order/limit/'+ID), ask('/api/coin/'+ID+'/quantity')]);
+ LIMIT=Number((await l.json()).data.limit)||0; ROWS=await q.json();
+ if(!ROWS.some(r=>r.quantity>0)||!LIMIT){ note('Limit is exceeded'); return; }
+ draw(); }
+function note(t){ const d=document.createElement('div'); d.textContent=t; document.body.append(d); }
+function total(){ return Object.values(n).reduce((a,b)=>a+b,0); }
+function draw(){ document.getElementById('root').innerHTML =
+ `<div class="ant-modal-wrap"><div class="ant-modal"><table><thead><tr><th>Branches</th><th>Limit ${LIMIT} pcs.</th></tr></thead><tbody>`+
+ ROWS.map((r,i)=>`<tr><td>${r.name}</td><td><div>`+(n[i]?`<button onclick="n[${i}]--;draw()">-</button><div>${n[i]}</div>`:'')+
+ `<button class="${busy===i?'ant-btn-loading':''}" ${total()>=LIMIT?'disabled':''} onclick="plus(${i})">+</button></div></td></tr>`).join('')+
+ `</tbody></table><div class="ant-modal-footer"><button class="ant-btn-primary" ${total()?'':'disabled'} onclick="add()">Add To Basket</button>`+
+ '<button>Cancel</button></div></div></div>'; }
+async function plus(i){
+ if(busy===i) return;
+ if(!n[i]){ n[i]=1; draw(); return; }
+ busy=i; draw();
+ const r=await ask('/api/cart/v2/available/up',{branch_id:ROWS[i].id,coin_id:ID,current_count:n[i],count:1});
+ busy=-1; if(r.ok) n[i]++; else note((await r.json()).message);
+ draw(); }
 async function add(){
  if(MODE==='silent') return;
- const branches=Object.entries(n).filter(e=>e[1]>0).map(([i,c])=>({branch_id:+i,name:ROWS[i].name,count:c}));
- const r=await fetch('/api/cart/add/'+ID,{method:'POST',body:JSON.stringify({branches})});
- if(r.status===401){ location='/en/login'; return; }
- if(!r.ok) return;
- document.getElementById('root').innerHTML = MODE==='quiet_ok' ? '' : '<div>Successfully added</div>';
+ const branches=Object.entries(n).filter(e=>e[1]>0).map(([i,c])=>({branch_id:ROWS[i].id,count:c}));
+ const r=await ask('/api/cart/add/'+ID,{branches});
+ if(!r.ok){ note((await r.json()).message); return; }
+ document.getElementById('root').innerHTML = MODE==='quiet_ok' ? '' : '<div>Goods are successfully added</div>';
  if(MODE==='redirect') location='/en/checkout';
  fetch('/api/cart/v2/count');
 }
 </script>"""
+CART_PAGE = """<h1>Basket</h1><script>setInterval(()=>fetch('/api/cart/v2/count'),300)</script>"""
 
 
 class FakeShop:
     def __init__(self):
         self.coins: list[dict] = []
-        self.branches: dict[int, list[str]] = {}
-        self.limit = 3
+        self.branches: dict[int, dict[str, int]] = {}
+        self.limit: int | dict[int, int] = 3
+        self.exact = False          # False: как сейчас, вместо остатка только 1 («есть») или 0
+        self.open = True
+        self.closes = "13:00:00"
+        self.stock_answer = "list"  # в каком виде отдавать остатки: list | odd (незнакомый)
+        self.rename = lambda name: name     # как филиал назван на странице монеты
         self.add_mode: str | dict[int, str] = "ok"
         self.cart: list[dict] = []
         self.hits: list[str] = []
@@ -50,9 +79,22 @@ class FakeShop:
     def add_coin(self, id: int, prod: str = "2026-12-22", branches=("Astana branch",), **kw):
         self.coins.append({"id": id, "name": f"COIN {id}", "series": {"id": 1, "name_": "S"},
                            "is_active": 1, "is_sale_mobile_app_only": 0, "price": 41000,
-                           "prod_date": prod, "circulation": 1000, "quantity": 5, **kw})
-        self.branches[id] = list(branches)
+                           "prod_date": prod, "circulation": 1000, "quantity": 5,
+                           "material_type": {"id": 3, "name": "Base metals"}, **kw})
+        self.branches[id] = dict(branches) if isinstance(branches, dict) else {b: 99 for b in branches}
         return self
+
+    def said(self, n: int) -> int:
+        """Остаток в том виде, в каком его показывает сайт."""
+        return n if self.exact else min(n, 1)
+
+    def stock(self, cid: int, page: bool = False) -> list[dict]:
+        rows = {"Empty branch": 0, **self.branches.get(cid, {})}
+        return [{"id": i, "name": self.rename(b) if page and i else b, "quantity": self.said(n)}
+                for i, (b, n) in enumerate(rows.items())]
+
+    def limit_of(self, cid: int) -> int:
+        return self.limit if isinstance(self.limit, int) else self.limit.get(cid, 1)
 
     def mode(self, cid: int) -> str:
         return self.add_mode if isinstance(self.add_mode, str) else self.add_mode.get(cid, "ok")
@@ -89,16 +131,26 @@ class FakeShop:
                 path = self.path.split("?")[0]
                 shop.hits.append("GET " + path)
                 if path == "/api/catalogue":
-                    return self.reply({"content": shop.coins, "pagination": {}})
+                    return self.reply({"content": [{**c, "quantity": shop.said(c["quantity"])} for c in shop.coins],
+                                       "pagination": {}})
                 if path == "/api/working-hours":
-                    return self.reply({"data": {"status": True, "start_time": "10:00:00",
-                                                "close_time": "13:00:00"}})
+                    return self.reply({"data": {"status": shop.open, "start_time": "10:00:00",
+                                                "close_time": shop.closes}})
                 if path == "/api/release-plans/soon-on-sale":
                     return self.reply({"data": []})
                 if path == "/api/cities":
                     return self.reply({"data": [{"id": 1, "name": "Astana"}, {"id": 2, "name": "Almaty"}]})
                 if path.startswith("/api/cart/v2/calculate/order/limit/"):
-                    return self.reply({"data": {"limit": shop.limit}})
+                    return self.reply({"data": {"limit": shop.limit_of(int(path.rsplit("/", 1)[1]))}}
+                                      if self.logged else {}, 200 if self.logged else 401)
+                m = re.fullmatch(r"/api/coin/(\d+)(/quantity)?", path)
+                if m and m.group(2):
+                    return self.reply(shop.stock(int(m.group(1)), page=True) if self.logged else {},
+                                      200 if self.logged else 403)
+                if m:
+                    return self.reply({"data": {"id": int(m.group(1)), "branch_quantity":
+                                                shop.stock(int(m.group(1))) if shop.stock_answer == "list"
+                                                else {"quantity": 5}}})
                 if path == "/api/cart/v2/count":
                     return self.reply({"data": len(shop.cart)}, 200 if self.logged else 401)
                 if path == "/en/login":
@@ -109,23 +161,31 @@ class FakeShop:
                 m = re.fullmatch(r"/en/catalog/(\d+)", path)
                 if m:
                     cid = int(m.group(1))
-                    names = shop.branches.get(cid, [])
-                    rows = [{"name": "Empty branch", "stock": False}] + \
-                           [{"name": b, "stock": True} for b in names]
-                    return self.reply(COIN_PAGE % {
-                        "name": f"COIN {cid}", "limit": shop.limit, "id": cid,
-                        "rows": json.dumps(rows), "mode": json.dumps(shop.mode(cid))})
+                    page = COIN_PAGE
+                    for key, value in {"name": f"COIN {cid}", "id": cid, "mode": json.dumps(shop.mode(cid)),
+                                       "open": json.dumps(shop.open),
+                                       "in_cart": json.dumps(any(c["coin"] == cid for c in shop.cart))}.items():
+                        page = page.replace(f"%({key})s", str(value))
+                    return self.reply(page)
+                if path == "/en/cart":
+                    return self.reply(CART_PAGE)
                 if path == "/en/checkout":
                     return self.reply("<h1>Checkout</h1><p>%d</p>" % len(shop.cart))
                 if path in ("/en", "/en/catalog"):
                     cookie = {"Set_Cookie": f"access_token={shop.session}; Path=/; Max-Age=3600"} \
                         if shop.auto_login else {}
-                    return self.reply("<h1>Catalog</h1><a href=/en/checkout>Cart</a>", **cookie)
+                    return self.reply("<h1>Catalog</h1><a href=/en/cart>Cart</a>", **cookie)
                 self.reply({"message": "not found"}, 404)
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 shop.hits.append("POST " + self.path)
+                if self.path == "/api/cart/v2/available/up":
+                    d = json.loads(body)
+                    names = list({"Empty branch": 0, **shop.branches.get(d["coin_id"], {})}.values())
+                    enough = d["current_count"] + d["count"] <= names[d["branch_id"]]
+                    return self.reply({"message": "Success" if enough else "Insufficient quantity"},
+                                      200 if enough else 422)
                 cid = int(self.path.rsplit("/", 1)[1])
                 mode = shop.mode(cid)
                 if mode == "login" or not self.logged:
@@ -134,8 +194,13 @@ class FakeShop:
                     return self.reply({"message": "Server error"}, 500)
                 if mode == "limit":
                     return self.reply({"message": "Limit is exceeded"}, 422)
-                for b in json.loads(body)["branches"]:
-                    shop.cart.append({"coin": cid, "branch": b["name"], "count": b["count"]})
+                rows = list({"Empty branch": 0, **shop.branches[cid]}.items())
+                sent = [(*rows[b["branch_id"]], b["count"]) for b in json.loads(body)["branches"]]
+                if any(count > there for _, there, count in sent):
+                    return self.reply({"message": "Insufficient quantity of goods in stock"}, 422)
+                for name, _, count in sent:
+                    page_name = shop.rename(name) if name != "Empty branch" else name
+                    shop.cart.append({"coin": cid, "branch": page_name, "count": count})
                 self.reply({"message": "Success"})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)

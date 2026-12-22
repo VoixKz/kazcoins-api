@@ -6,9 +6,12 @@ import json
 import os
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
+ASK_AT_ONCE = 4                         # больше одновременных запросов сайту не шлём
 API = os.environ.get("KAZCOINS_API", "https://api-kazcoins.nationalbank.kz").rstrip("/")
 SITE = os.environ.get("KAZCOINS_SITE", "https://kazcoins.nationalbank.kz").rstrip("/")
 
@@ -56,6 +59,11 @@ def working_hours() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def is_open(hours: dict | None) -> bool:
+    """Магазин продаёт? Если сайт не ответил, считаем, что да: проверит сама страница."""
+    return hours is None or bool(hours.get("status"))
+
+
 def soon_on_sale_ids() -> set[int]:
     out: set[int] = set()
     for it in _items(try_api_get("/api/release-plans/soon-on-sale")):
@@ -72,12 +80,66 @@ def cities() -> list[str]:
     return sorted({n for n in names if isinstance(n, str) and n})
 
 
-def order_limit(coin_id: int) -> int | None:
-    """Сколько штук монеты можно взять одному человеку."""
-    j = try_api_get(f"/api/cart/v2/calculate/order/limit/{coin_id}")
+COUNT_KEYS = ("quantity", "count", "available", "balance", "remains", "amount")
+NAME_KEYS = ("branch_name", "branch", "name", "name_", "title")
+
+
+def _first(d: dict, keys):
+    return next((d[k] for k in keys if d.get(k) is not None), None)
+
+
+def _whole(v) -> int | None:
+    if isinstance(v, str) and v.strip().isdigit():
+        v = int(v)
+    return v if type(v) is int and v >= 0 else None
+
+
+def read_branches(data) -> dict[str, int] | None:
+    """{филиал: штук} из ответа сайта. Точный вид ответа не описан, поэтому понимает
+    несколько. None, если ответ незнакомый: гадать нельзя, от этого зависит покупка."""
+    if isinstance(data, dict):
+        inner = _first(data, ("branches", "branch_quantity", "content", "items", "data", "quantity"))
+        if isinstance(inner, (list, dict)):
+            return read_branches(inner)
+        if data and not set(data) & {*COUNT_KEYS, *NAME_KEYS, "id"} \
+                and all(type(v) is int and v >= 0 for v in data.values()):
+            return dict(data)
+        return None
+    if not isinstance(data, list) or not data:
+        return None
+    out: dict[str, int] = {}
+    for it in data:
+        name = _first(it, NAME_KEYS) if isinstance(it, dict) else None
+        if isinstance(name, dict):
+            name = _first(name, ("name", "name_", "title"))
+        n = _whole(_first(it, COUNT_KEYS)) if isinstance(it, dict) else None
+        if not isinstance(name, str) or not name.strip() or n is None:
+            return None
+        out[name.strip()] = out.get(name.strip(), 0) + n
+    return out
+
+
+def branch_stock(coin_id: int) -> dict[str, int] | None:
+    """В каких филиалах есть монета. None, если узнать не удалось. Без входа сайт
+    вместо числа штук отдаёт 1 («есть») или 0."""
+    j = try_api_get(f"/api/coin/{coin_id}")
     data = j.get("data") if isinstance(j, dict) else None
-    n = data.get("limit") if isinstance(data, dict) else None
-    return n if isinstance(n, int) else None
+    return read_branches(data.get("branch_quantity")) if isinstance(data, dict) else None
+
+
+def ask_all(fn, ids, wait_s: float = 20, tick=lambda: time.sleep(0.05)) -> dict:
+    """{номер: fn(номер)}, не больше 4 запросов сразу и не дольше wait_s. Пока ждёт, зовёт tick.
+    Монеты, о которых сайт не ответил, в итог не попадают."""
+    pool = ThreadPoolExecutor(ASK_AT_ONCE)
+    jobs = {i: pool.submit(fn, i) for i in ids}
+    end = time.time() + wait_s
+    try:
+        while time.time() < end and not all(j.done() for j in jobs.values()):
+            tick()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    ready = {i: j for i, j in jobs.items() if j.done() and not j.cancelled() and not j.exception()}
+    return {i: j.result() for i, j in ready.items() if j.result() is not None}
 
 
 def _reachable(host: str, port: int = 443) -> bool:

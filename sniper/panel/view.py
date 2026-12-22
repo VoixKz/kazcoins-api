@@ -6,7 +6,8 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 
-from kazbot.schedule import describe_start, next_start, now_almaty
+from kazbot.plan import BY_STOCK
+from kazbot.schedule import describe_start, minutes_between, next_start, now_almaty, shop_start
 
 from .settings import Settings
 
@@ -85,9 +86,14 @@ def headline(st: dict | None, now: datetime | None = None) -> tuple[str, str]:
         return "Нужна ваша помощь", "Поставьте галочку «Я не робот» в окне Chrome"
     stage = st["stage"]
     text = st["message"]
+    till = f"{datetime.fromisoformat(st['until']):%H:%M}" if st["until"] else ""
     if stage == "checkout":
-        title = "Монеты в корзине" if st["added"] else "Проверьте корзину"
-        return title, text + ". Когда закончите, закройте Chrome"
+        title = ("Монеты в корзине" if st["added"] else "Проверьте корзину" if st["unsure"] else
+                 "Поиск закончен")
+        if st["can_go_on"]:
+            return title, f"{text}. Chrome не закрывайте: после оплаты буду искать дальше" + \
+                (f" до {till}" if till else "")
+        return title, ("" if text == title else text + ". ") + "Когда закончите, закройте Chrome"
     title = TITLES.get(stage, "")
     if stage == "login" and st["busy"] and not (_left(st, "start_at", now) or 0) > 0:
         title = "Нужен вход, иначе монеты не добавить"
@@ -99,19 +105,59 @@ def headline(st: dict | None, now: datetime | None = None) -> tuple[str, str]:
     more = _left(st, "search_until", now)
     if stage in ("searching", "adding") and more is not None and has_cart(st):
         text = f"Остальные монеты ищу ещё {clock(more)}"
+    elif stage in ("searching", "adding") and till:
+        text = text or (f"Ищу дальше до {till}. Прошлый заказ можно спокойно оплачивать" if st["done"] else
+                        f"Работаю до {till}. Можно свернуть окно, но не закрывать Chrome")
     return title, "" if text.strip(".") == title else text
 
 
-def planned_start(s: Settings, now: datetime | None = None) -> str:
-    """Когда начнётся поиск, если нажать «Запустить» сейчас."""
+def planned_start(s: Settings, now: datetime | None = None, hours: dict | None = None) -> str:
+    """Когда начнётся поиск, если нажать «Запустить» сейчас. hours: часы с сайта магазина."""
     now = now or now_almaty()
+    if s.hours == "shop":
+        return shop_start(now, hours)[2] if hours else "Часы работы узнаю на сайте магазина"
     if s.no_wait:
         return "Начну сразу"
     try:
-        target, kind = next_start(now, s.at or "", s.max_minutes)
+        minutes = minutes_between(s.at or "", s.until or "")
+        target, kind = next_start(now, s.at, minutes)
     except (ValueError, TypeError):
         return ""
-    return "Время старта прошло, начну сразу" if kind == "now" else describe_start(now, target, kind)
+    if minutes <= 0:
+        return ""
+    return "Время уже идёт, начну сразу" if kind == "now" else describe_start(now, target, kind)
+
+
+def cart_total(st: dict) -> tuple[str, str]:
+    """(сколько всего в корзине, предупреждение о разных заказах)."""
+    pieces = sum(c["qty"] for c in st["added"])
+    cost = sum(c["qty"] * (c.get("price") or 0) for c in st["added"])
+    branches = list(dict.fromkeys(b for c in st["added"] for b in c.get("branches") or [c["branch"]]))
+    total = f"Всего {pieces} шт. на {money(cost)}" if pieces else ""
+    if len(branches) < 2:
+        return total, ""
+    main = st.get("branch") or branches[0]
+    return total, (f"Филиалов: {len(branches)}, это разные заказы. Начните с «{main}», там больше всего. "
+                   "Если сайт не даст оплатить всё вместе, уберите из корзины остальные филиалы")
+
+
+LIMITS_NOTE = ("Точный лимит сайт показывает только после входа. Здесь обычные: золото и серебро 2, "
+               "пруфлайк 5, остальные 10")
+
+
+def plan_total(plan, s: Settings) -> tuple[str, str]:
+    """(итог теста, что в нём неизвестно)."""
+    if not plan.steps:
+        return "", ""
+    text = f"Всего {plan.pieces} шт. примерно на {money(plan.cost)}"
+    guess = LIMITS_NOTE if s.qty == "max" else ""
+    if s.branch_mode in BY_STOCK:
+        if not plan.branches:
+            return text, "Сайт не сказал, в каких филиалах есть монеты. Бот возьмёт первый доступный"
+        text += f". Филиал: {plan.branches[0]}"
+        if len(plan.branches) > 1:
+            text += f", недостающее: {', '.join(plan.branches[1:])}"
+    return text, guess
 
 
 def money(value) -> str:

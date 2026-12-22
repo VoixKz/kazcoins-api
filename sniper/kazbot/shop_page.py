@@ -2,25 +2,32 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable
 
 from . import api
 from .osutil import log, notify
+from .plan import find_branch
 from .schedule import ALMATY
 
 BUTTON_WAIT_S = 8
-MODAL_WAIT_S = 5
+MODAL_WAIT_S = 8
 CONFIRM_WAIT_S = 40
 CAPTCHA_WAIT_S = 120
+PLUS_WAIT_S = 4
 
 RESERVE = timedelta(minutes=15)
+SHOP_CLOSED = "Магазин сейчас закрыт"
+PAGE_FAILED = "Chrome не открывает сайт магазина, хотя интернет есть. Проверьте VPN и прокси"
 
-OPEN_PATTERNS = ["To Basket", "В корзину", "Buy now", "Купить сейчас", "Сатып алу",
-                 "Себетке", "Корзинаға"]
+# Кнопка своей монеты: у похожих монет внизу страницы надписи нет. В узком окне сайт прячет
+# и эту надпись, но в коде страницы она остаётся. «Купить сейчас» ведёт в другое окно.
+OPEN_BUTTON = re.compile(r"(?<!added )to basket|в корзину|себетке", re.I)
+IN_CART_BUTTON = re.compile(r"added to basket|в корзине|себетте", re.I)
 SUBMIT_PATTERNS = ["Add to cart", "Add To Basket", "Добавить в корзину", "Добавить",
                    "Қосу", "Подтвердить"]
 
@@ -34,11 +41,13 @@ class AddResult:
       never  - повторять бесполезно
       unsure - запрос ушёл, но ответа нет: повтор мог бы добавить монету дважды
       login  - сайт требует войти
+      wait   - сейчас купить нельзя ничего (магазин закрыт, страница не открылась)
     """
     status: str
     qty: int = 0
-    branch: str | None = None
+    branch: str | None = None               # текстом, для человека
     reason: str = ""
+    branches: list[str] = field(default_factory=list)    # откуда взяли, главный первым
 
 
 class CartWatch:
@@ -51,7 +60,9 @@ class CartWatch:
         self.count: int | None = None
         self.reserved_until: datetime | None = None
         self.authorized: bool | None = None   # None: сайт ещё не проверял вход
-        # {coin, status, message}; message = None, пока тело ответа не пришло
+        self.limits: dict[int, int] = {}      # лимит на человека, как его сказал сайт
+        self.stock: dict[int, dict[str, int]] = {}    # остатки в окне выбора филиала
+        # {coin, status, message, count}; message = None, пока тело ответа не пришло
         self.adds: list[dict] = []
         self._by_request: dict = {}
         ctx.on("response", self._on_response)
@@ -59,8 +70,7 @@ class CartWatch:
 
     @staticmethod
     def _about_cart(req) -> bool:
-        # calculate отвечает и без входа, о корзине ничего не говорит
-        return "/api/cart/" in req.url and "/calculate/" not in req.url and req.method != "OPTIONS"
+        return "/api/cart/" in req.url and req.method != "OPTIONS"
 
     def _on_response(self, resp):
         """Код ответа известен сразу. Тело здесь читать нельзя: если страница
@@ -70,7 +80,8 @@ class CartWatch:
             return
         m = self.ADD.search(resp.url)
         if m:
-            entry = {"coin": int(m.group(1)), "status": resp.status, "message": None}
+            entry = {"coin": int(m.group(1)), "status": resp.status, "message": None,
+                     "count": self._sent_count(req)}
             self.adds.append(entry)
             self._by_request[req] = entry
         if resp.status == 401:
@@ -78,8 +89,20 @@ class CartWatch:
         elif resp.status < 400:
             self.authorized = True
 
+    @staticmethod
+    def _sent_count(req) -> int | None:
+        """Сколько штук страница на самом деле отправила в корзину."""
+        try:
+            n = sum(int(b["count"]) for b in json.loads(req.post_data)["branches"])
+            return n if n > 0 else None
+        except Exception:
+            return None
+
+    LIMIT = re.compile(r"/api/cart/v2/calculate/order/limit/(\d+)")
+    STOCK = re.compile(r"/api/coin/(\d+)/quantity")
+
     def _on_finished(self, req):
-        if self._about_cart(req):
+        if self._about_cart(req) or self.STOCK.search(req.url):
             self._finished.append(req)
 
     def refresh(self):
@@ -93,6 +116,8 @@ class CartWatch:
                 status, body = 0, None
             if entry is not None:
                 entry["message"] = str(body.get("message") or "") if isinstance(body, dict) else ""
+            if status == 200 and self._about_coin(req.url, body):
+                continue
             if status != 200 or not isinstance(body, dict):
                 continue
             path, data = req.url.split("?")[0].rstrip("/"), body.get("data")
@@ -102,6 +127,18 @@ class CartWatch:
                     self.count = n
             elif path.endswith("/api/cart/v2") and isinstance(data, list):
                 self._read_reserve(data)
+
+    def _about_coin(self, url: str, body) -> bool:
+        limit, stock = self.LIMIT.search(url), self.STOCK.search(url)
+        if limit:
+            data = body.get("data") if isinstance(body, dict) else None
+            n = data.get("limit") if isinstance(data, dict) else None
+            self.limits[int(limit.group(1))] = int(n) if str(n).isdigit() else 0
+        elif stock:
+            found = api.read_branches(body)
+            if found is not None:
+                self.stock[int(stock.group(1))] = found
+        return bool(limit or stock)
 
     def _read_reserve(self, items: list):
         times = []
@@ -139,20 +176,22 @@ def click_by_text(page, patterns: list[str]) -> bool:
     return False
 
 
-def has_any_text(page, patterns: list[str]) -> bool:
+def coin_button(page, pattern: re.Pattern):
+    """Кнопка с такой надписью или None."""
     try:
-        return any(page.get_by_text(p).count() > 0 for p in patterns)
+        loc = page.locator("button").filter(has_text=pattern)
+        return loc.first if loc.count() > 0 else None
     except Exception:
-        return False
+        return None
 
 
 def read_limit(page) -> int | None:
-    """Ищет на странице 'Limit N pcs.' / 'Лимит N шт'."""
+    """'Limit N pcs.' в окне выбора филиала. До его открытия сайт лимит не показывает."""
     try:
         body = page.inner_text("body", timeout=3000)
     except Exception:
         return None
-    for pat in (r"Limit\s+(\d+)\s*pcs", r"Лимит\s*(\d+)\s*шт", r"Шектеу\s*(\d+)"):
+    for pat in (r"Limit\s+(\d+)\s*pcs", r"Лимит\s*(\d+)\s*шт", r"Лимит\s*(\d+)\s*дана"):
         m = re.search(pat, body, re.I)
         if m:
             return int(m.group(1))
@@ -170,7 +209,7 @@ def modal_open(page) -> bool:
 
 
 def branch_rows(page) -> list[dict]:
-    """Строки филиалов: [{name, text, plus}]. plus = None, если выбрать нельзя."""
+    """Строки филиалов: [{name, text, row, plus}]. plus = None, если выбрать нельзя."""
     scopes = [page.locator(".ant-modal:visible").last] if modal_open(page) else []
     scopes.append(page)
     for scope in scopes:
@@ -185,13 +224,42 @@ def branch_rows(page) -> list[dict]:
                         continue
                     plus = tr.locator("button").filter(has_text="+")
                     ok = plus.count() > 0 and plus.first.is_enabled()
-                    rows.append({"text": txt, "name": re.split(r"[\n\t]", txt)[0].strip(),
+                    rows.append({"text": txt, "name": re.split(r"[\n\t]", txt)[0].strip(), "row": tr,
                                  "plus": plus.first if ok else None})
             except Exception:
                 continue
             if any(r["plus"] for r in rows) or (rows and sel == "tbody tr"):
                 return rows
     return []
+
+
+def picked_in(row: dict) -> int:
+    """Сколько штук выбрано в строке: число между «-» и «+». Пока ничего, там один «+»."""
+    m = re.search(r"[-−–]\s*(\d+)\s*\+", row["row"].inner_text(timeout=1000))
+    return int(m.group(1)) if m else 0
+
+
+def press_plus(row: dict, pump: Callable[[int], None]) -> bool:
+    """Одно нажатие «+». Со второй штуки сайт сам проверяет остаток и может отказать,
+    поэтому считаем не нажатия, а число на странице."""
+    try:
+        if not row["plus"].is_enabled():
+            return False
+        before = picked_in(row)
+        row["plus"].click(timeout=2000)
+    except Exception:
+        return False
+    end, still = time.time() + PLUS_WAIT_S, 0
+    while time.time() < end and still < 8:
+        pump(60)
+        try:
+            if picked_in(row) > before:
+                return True
+            busy = "loading" in (row["plus"].get_attribute("class", timeout=1000) or "")
+        except Exception:
+            return False
+        still = 0 if busy else still + 1
+    return False
 
 
 def captcha_visible(page) -> bool:
@@ -226,12 +294,37 @@ def click_submit(page) -> bool:
 
 # ------------------------------------------------------------ добавление
 
+def choose_rows(rows: list[dict], branch: str | None, places, several: bool,
+                stock: dict[str, int] | None = None) -> list[dict]:
+    """Из каких строк брать, по очереди. stock: остатки, которые сайт сказал странице:
+    сам он показывает «+» и там, где монеты нет."""
+    free = [r for r in rows if r["plus"] and (stock or {}).get(r["name"]) != 0]
+    if branch:
+        return [r for r in free if branch.lower() in r["text"].lower()][:1]
+    names = [r["name"] for r in rows]
+    out, known = [], False
+    for name in places:
+        same = find_branch(name, names)
+        known = known or same is not None
+        out += [r for r in free if r["name"] == same][:1]
+    if several:
+        return out + [r for r in free if r not in out]
+    if known:
+        return out[:1]
+    if places and free:
+        log("на странице филиалы называются иначе, беру первый доступный")
+    return free[:1]
+
+
 def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
                 pump: Callable[[int], None], hold: Callable[[int], None],
-                cart: CartWatch, on_captcha: Callable[[bool], None] = lambda on: None) -> AddResult:
+                cart: CartWatch, on_captcha: Callable[[bool], None] = lambda on: None,
+                places=(), several: bool = False, cap: int | None = None) -> AddResult:
     """
     pump(ms) ждёт и может прерваться по команде «Остановить».
     hold(ms) ждёт без прерывания: после отправки надо узнать, чем кончилось.
+    branch: только этот филиал. places: филиалы из расчёта, по очереди.
+    several: недостающее добирать из других филиалов. cap: больше штук брать нельзя (сумма).
     """
     cid = coin["id"]
 
@@ -245,38 +338,44 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
     try:
         page.goto(f"{api.SITE}/en/catalog/{cid}", wait_until="domcontentloaded", timeout=20000)
     except Exception as e:
-        return AddResult("retry", reason=f"страница не открылась ({type(e).__name__})")
+        log("страница не открылась:", type(e).__name__)
+        return AddResult("wait", reason=PAGE_FAILED)
 
     end = time.time() + BUTTON_WAIT_S
-    while not has_any_text(page, OPEN_PATTERNS):
+    while (button := coin_button(page, OPEN_BUTTON)) is None:
         if "shop_disabled" in page.url:
-            return AddResult("retry", reason="банк временно отключил магазин")
+            return AddResult("wait", reason="Банк временно отключил магазин")
         if is_login_url(page.url):
             return AddResult("login", reason="сайт просит войти")
+        if coin_button(page, IN_CART_BUTTON) is not None:
+            return AddResult("never", reason="уже лежит в корзине")
         if time.time() > end:
-            return AddResult("retry", reason="не нашёл кнопку «В корзину»")
+            # Пока магазин закрыт, кнопок покупки на странице нет совсем.
+            return (AddResult("retry", reason="не нашёл кнопку «В корзину»")
+                    if api.is_open(api.working_hours()) else
+                    AddResult("wait", reason=SHOP_CLOSED))
         pump(100)
 
-    limit = read_limit(page)
-    if limit is None and want_max:
-        limit = api.order_limit(cid)
-    if limit is not None and limit <= 0:
-        return AddResult("never", reason="лимит на человека исчерпан")
-    want = 1
-    if want_max:
-        if limit is None:
-            log(f"лимит для #{cid} узнать не удалось, беру 1 шт.")
-        else:
-            want = max(1, min(limit, coin.get("quantity") or 1))
-            log(f"лимит на человека {limit}, беру до {want}")
-
-    if not click_by_text(page, OPEN_PATTERNS):
+    cart.refresh()
+    cart.limits.pop(cid, None)
+    cart.stock.pop(cid, None)
+    try:
+        button.click(timeout=4000)
+    except Exception:
         return AddResult("retry", reason="не нажалась кнопка «В корзину»")
 
+    # Сначала сайт спрашивает лимит и остатки, потом открывает окно. Если нельзя, не открывает.
     end = time.time() + MODAL_WAIT_S
-    while not modal_open(page) and time.time() < end:
+    while not modal_open(page):
+        cart.refresh()
         if is_login_url(page.url):
             return AddResult("login", reason="сайт просит войти")
+        if cart.limits.get(cid) == 0:
+            return AddResult("never", reason="лимит на человека исчерпан")
+        if is_checkout_url(page.url):
+            return AddResult("never", reason="уже лежит в корзине")
+        if time.time() > end:
+            return AddResult("retry", reason="окно выбора филиала не открылось")
         pump(100)
 
     # Строки филиалов могут появиться чуть позже самого окна.
@@ -286,38 +385,53 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
         pump(150)
         rows = branch_rows(page)
 
-    if branch:
-        row = next((r for r in rows if branch.lower() in r["text"].lower() and r["plus"]), None)
-        if row is None:
-            escape()
-            return AddResult("retry", branch=branch, reason=f"нет в филиале «{branch}»")
-    else:
-        row = next((r for r in rows if r["plus"]), None)
-        if row is None:
-            escape()
-            return AddResult("retry", reason="ни в одном филиале нет монеты")
+    cart.refresh()
+    limit = read_limit(page) or cart.limits.get(cid)
+    want = 1
+    if want_max:
+        if limit is None:
+            log(f"лимит для #{cid} узнать не удалось, беру 1 шт.")
+        else:
+            want = limit
+            log(f"лимит на человека {limit}")
+    if cap is not None:
+        want = min(want, cap)
 
+    chosen = choose_rows(rows, branch, places, several, cart.stock.get(cid))
+    if not chosen:
+        escape()
+        only = branch or (places[0] if places and any(r["plus"] for r in rows) else None)
+        return AddResult("retry", branch=only, reason=f"нет в филиале «{only}»" if only else
+                         "ни в одном филиале нет монеты")
+
+    parts: list[tuple[str, int]] = []
     got = 0
-    for _ in range(want):
-        try:
-            if not row["plus"].is_enabled():
-                break
-            row["plus"].click(timeout=2000)
-        except Exception:
+    for row in chosen:
+        n = 0
+        while got < want and press_plus(row, pump):
+            n += 1
+            got += 1
+        if n:
+            parts.append((row["name"], n))
+        if got >= want:
             break
-        got += 1
-        pump(150)
     if got == 0:
         escape()
-        return AddResult("retry", branch=row["name"], reason="не удалось выбрать количество")
-    log(f"филиал «{row['name']}», штук: {got}")
+        return AddResult("retry", branch=chosen[0]["name"], reason="не удалось выбрать количество")
+    where = parts[0][0] if len(parts) == 1 else ", ".join(f"{b} ({n})" for b, n in parts)
+    log(f"филиал «{where}», штук: {got}")
+
+    def added(n: int | None = None) -> AddResult:
+        if n is not None and n != got:
+            log(f"сайт отправил в корзину {n} шт., а не {got}")
+        return AddResult("added", n or got, where, branches=[b for b, _ in parts])
 
     cart.refresh()
     count_before = cart.count
     adds_before = len(cart.adds)
     if not click_submit(page):
         escape()
-        return AddResult("retry", branch=row["name"], reason="не нашёл кнопку подтверждения")
+        return AddResult("retry", branch=where, reason="не нашёл кнопку подтверждения")
 
     # Дальше монета может оказаться в корзине, поэтому ждём без прерывания.
     submitted = time.time()
@@ -331,7 +445,7 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
         if answer:
             status, msg = answer["status"], answer["message"]
             if status < 300:
-                result = AddResult("added", got, row["name"])
+                result = added(answer["count"])
             elif status == 401:
                 result = AddResult("login", reason="сайт просит войти")
             elif status == 403:
@@ -340,10 +454,9 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
             elif msg is not None or time.time() - submitted > 3:
                 msg = msg or f"ошибка {status}"
                 if "limit" in msg.lower() or "лимит" in msg.lower():
-                    result = AddResult("never", branch=row["name"],
-                                       reason="лимит на человека исчерпан")
+                    result = AddResult("never", branch=where, reason="лимит на человека исчерпан")
                 else:
-                    result = AddResult("retry", branch=row["name"], reason=f"сайт отказал: {msg}")
+                    result = AddResult("retry", branch=where, reason=f"сайт отказал: {msg}")
         if result:
             break
         if is_login_url(page.url):
@@ -351,7 +464,7 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
         elif (is_checkout_url(page.url)
               or (count_before is not None and (cart.count or 0) > count_before)
               or page.locator("text=/successfully added|успешно добавлен/i").count() > 0):
-            result = AddResult("added", got, row["name"])
+            result = added()
         elif not captcha and captcha_visible(page):
             captcha = True
             end = time.time() + CAPTCHA_WAIT_S
@@ -360,9 +473,9 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
     if captcha:
         on_captcha(False)
     if result is None:
-        result = (AddResult("retry", branch=row["name"], reason="капча не пройдена")
+        result = (AddResult("retry", branch=where, reason="капча не пройдена")
                   if captcha or refused else
-                  AddResult("unsure", got, row["name"], "сайт не ответил, проверьте корзину"))
+                  AddResult("unsure", got, where, "сайт не ответил, проверьте корзину"))
     if result.status in ("retry", "never"):
         escape()
     return result

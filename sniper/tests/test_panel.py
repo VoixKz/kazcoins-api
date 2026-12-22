@@ -12,7 +12,7 @@ from panel_kit import PanelProc
 def panel(shop, tmp_path):
     shop.auto_login = True
     p = PanelProc(shop, tmp_path)
-    (p.home / "settings.json").write_text(json.dumps({"last": {"profile": p.profile, "no_wait": True, "top": 2}}))
+    (p.home / "settings.json").write_text(json.dumps({"last": {"profile": p.profile, "top": 2, "keep_on": False}}))
     yield p
     p.close()
 
@@ -110,3 +110,79 @@ def test_site_down_is_said_in_words(shop, panel, page):
     page.goto(panel.url)
     expect(page.get_by_text("Сайт магазина сейчас недоступен").or_(
         page.get_by_text("Нет подключения к интернету"))).to_be_visible(timeout=15000)
+
+
+def choose(page, label, option):
+    page.get_by_label(label, exact=True).click()
+    page.get_by_role("option", name=option, exact=True).click()
+
+
+def test_whole_day_while_the_shop_is_open(shop, panel, page):
+    """Собрал, человек оплатил, бот ищет дальше сам. Потом кнопкой."""
+    (panel.home / "settings.json").write_text(json.dumps({"last": {
+        "profile": panel.profile, "after_first_minutes": 1}}))
+    shop.closes = "23:59:00"
+    shop.add_coin(901, "2026-10-01", name="ALPHA")
+    panel.start()
+    page.goto(panel.url)
+    expect(page.get_by_text("Магазин открыт до 23:59, начинаю сразу")).to_be_visible(timeout=10000)
+    expect(page.get_by_label("Время старта")).to_be_hidden()
+    expect(page.get_by_role("checkbox", name="После оплаты искать дальше")).to_be_checked()
+    button(page, "Запустить").click()
+    button(page, "Перейти к оплате").click(timeout=30000)
+    expect(button(page, "Искать дальше")).to_be_enabled(timeout=15000)
+    expect(page.get_by_text("после оплаты буду искать дальше до 23:59")).to_be_visible()
+    shop.cart.clear()                                         # заказ оформлен, корзина пустая
+    expect(page.get_by_text("Ищу дальше до 23:59")).to_be_visible(timeout=15000)
+    expect(page.get_by_text("Раньше за этот запуск")).to_be_visible()
+    shop.add_coin(902, "2026-10-02", name="BETA")
+    button(page, "Перейти к оплате").click(timeout=30000)
+    button(page, "Искать дальше").click(timeout=15000)
+    expect(button(page, "Остановить")).to_be_enabled(timeout=15000)
+    assert [c["coin"] for c in shop.cart] == [902]
+
+
+def test_maximum_preset_from_test_to_cart(shop, panel, page):
+    shop.exact, shop.limit = True, {901: 5, 902: 2}
+    base, silver = {"material_type": {"name": "Base metals"}, "quality": {"name": "proof-like"}}, \
+        {"material_type": {"name": "Silver"}}
+    shop.add_coin(901, "2026-10-01", {"Astana branch": 1, "Almaty branch": 3}, name="ALPHA", price=1000,
+                  quantity=4, **base)
+    shop.add_coin(902, "2026-09-01", {"Almaty branch": 9}, name="BETA", price=2000, quantity=9, **silver)
+    panel.start()
+    page.goto(panel.url)
+    choose(page, "Пресет", "Максимум монет")
+    expect(page.get_by_text("Как можно больше штук. Сначала филиал")).to_be_visible()
+    expect(page.get_by_label("Разных монет")).to_have_value("50")
+
+    button(page, "Тест без покупки").click()
+    expect(page.get_by_text("Всего 6 шт. примерно на 8\u00a0000\u00a0₸. Филиал: Almaty branch, "
+                            "недостающее: Astana branch")).to_be_visible()
+    expect(page.get_by_text("Точный лимит сайт показывает только после входа")).to_be_visible()
+    button(page, "Закрыть").click()
+    assert shop.cart == []
+    saved = json.loads((panel.home / "settings.json").read_text())["last"]
+    assert saved["branch_mode"] == "many" and saved["profile"] == panel.profile and saved["keep_on"] is False
+
+    page.get_by_label("Разных монет").fill("2")
+    expect(page.get_by_text("Как можно больше штук. Сначала филиал")).to_be_hidden()
+    button(page, "Запустить").click()
+    expect(page.get_by_text("Монеты в корзине")).to_be_visible(timeout=30000)
+    assert sorted((c["coin"], c["branch"], c["count"]) for c in shop.cart) == [
+        (901, "Almaty branch", 3), (901, "Astana branch", 1), (902, "Almaty branch", 2)]
+    expect(page.get_by_text("Всего 6 шт. на 8\u00a0000\u00a0₸")).to_be_visible()
+    expect(page.get_by_text("Филиалов: 2, это разные заказы. Начните с «Almaty branch»")).to_be_visible()
+
+
+def test_rare_by_mintage_and_budget_fields(shop, panel, page):
+    shop.add_coin(901, "2026-10-01", name="ALPHA", circulation=5000, price=100)
+    shop.add_coin(902, "2015-09-01", name="BETA", circulation=500, price=700)
+    panel.start()
+    page.goto(panel.url)
+    choose(page, "Пресет", "Редкие по тиражу")
+    expect(page.get_by_text("тираж 500", exact=True)).to_be_visible(timeout=10000)
+    expect(page.get_by_text("ALPHA")).to_be_hidden()
+    page.get_by_label("Не дороже").fill("1500")
+    button(page, "Тест без покупки").click()
+    expect(page.get_by_text("Всего 2 шт. примерно на 1\u00a0400\u00a0₸")).to_be_visible()
+    expect(page.get_by_text("тираж больше выбранного")).to_be_visible()

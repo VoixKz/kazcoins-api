@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 from .schedule import now_almaty
 
@@ -135,6 +137,30 @@ class KeepAwake:
 
 
 # ------------------------------------------------------------ браузер
+
+def dead_proxy() -> str:
+    """Адрес автопрокси из настроек Mac, если он не отвечает (так бывает после VPN). Иначе пусто.
+
+    С таким прокси Chrome не открывает ни одного сайта, хотя интернет есть.
+    """
+    if sys.platform != "darwin":
+        return ""
+    try:
+        text = subprocess.run(["scutil", "--proxy"], capture_output=True, text=True, timeout=3).stdout
+        if "ProxyAutoConfigEnable : 1" not in text:
+            return ""
+        url = urlsplit(text.split("ProxyAutoConfigURLString : ", 1)[1].split()[0])
+        port = url.port or (443 if url.scheme == "https" else 80)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return ""
+    if not url.hostname:
+        return ""
+    try:
+        socket.create_connection((url.hostname, port), 2).close()
+        return ""
+    except OSError:
+        return f"{url.hostname}:{port}"
+
 
 def find_browser(channel: str = "chrome") -> str | None:
     """Путь к установленному Chrome или Edge."""

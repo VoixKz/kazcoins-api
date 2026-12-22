@@ -13,14 +13,14 @@ def close_question(st: dict | None) -> str | None:
     """Что спросить перед закрытием. None: можно закрывать молча."""
     if not st or not st["busy"] or st["stage"] in OVER:
         return None
-    if st["added"] or st["unsure"]:
+    if st["added"] or st["unsure"] or st["done"]:
         return "Монеты в корзине. Chrome останется открытым, чтобы вы могли оплатить. Закрыть пульт?"
     return "Бот ещё работает. Если закрыть пульт, поиск остановится. Закрыть?"
 
 
 def after_close(client: LinkClient | None, st: dict | None):
     """Без монет в корзине бот не нужен, с монетами Chrome остаётся открытым."""
-    if client and st and not (st["added"] or st["unsure"]):
+    if client and st and not (st["added"] or st["unsure"] or st["done"]):
         client.send("stop")
 
 
