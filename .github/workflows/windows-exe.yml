@@ -27,7 +27,8 @@ jobs:
         if: always()
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: shots-start-bat, path: shots}
+        continue-on-error: true         # снимки окна для просмотра, без них сборка не хуже
+        with: {name: shots-start-bat, path: shots, retention-days: 3}
 
   exe:
     runs-on: windows-latest
@@ -45,15 +46,14 @@ jobs:
           pyinstaller --onefile --windowed --noconfirm --log-level WARN --name kazcoins-sniper
           --icon panel/icon.ico --splash panel/splash.png --collect-all nicegui
           --add-data "panel/style.css;panel" --add-data "panel/icon.ico;panel" pult.py
-      - uses: actions/upload-artifact@v4
-        with: {name: kazcoins-sniper, path: sniper/dist/kazcoins-sniper.exe}
       - name: window from the exe
         shell: bash
         env: {KAZCOINS_SHOTS: "${{ github.workspace }}/shots"}
         run: KAZCOINS_EXE="$(cygpath -w "$PWD/dist/kazcoins-sniper.exe")" python -m pytest -q tests/test_window.py
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: shots-exe, path: shots}
+        continue-on-error: true
+        with: {name: shots-exe, path: shots, retention-days: 3}
       - name: panel tests against the exe
         shell: bash
         run: KAZCOINS_EXE="$(cygpath -w "$PWD/dist/kazcoins-sniper.exe")" python -m pytest -q -n 2 tests/test_panel.py
