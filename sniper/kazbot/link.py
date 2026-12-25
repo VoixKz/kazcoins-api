@@ -27,7 +27,9 @@ class BotState:
         self._seq = 0
         self._log: list[dict] = []
         self._data = {"version": VERSION, "pid": os.getpid(), "busy": False,
-                      "profile": "", "channel": "", "login": None,
+                      "profile": "", "channel": "", "login": None, "login_until": None,
+                      "clock": 0,           # на сколько секунд отстают часы компьютера
+                      "notice": "",         # объявление закрытого магазина
                       "limits": {}}         # {номер: лимит}, что показал сайт после входа
         self.reset()
 

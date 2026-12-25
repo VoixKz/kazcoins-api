@@ -5,13 +5,16 @@ from __future__ import annotations
 import queue
 import random
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 from . import api, plan, shop_page
-from .osutil import KeepAwake, dead_proxy, find_browser, log, notify
-from .schedule import day_time, describe_start, minutes_between, next_start, now_almaty, shop_start
+from .osutil import KeepAwake, dead_proxy, find_browser, log, notify, raise_browser
+from .schedule import (clock_error, day_time, describe_start, from_computer, minutes_between, next_start, notice,
+                       now_almaty, shop_start)
 from .selection import Filter, pick
-from .shop_page import PAGE_FAILED, RESERVE, SHOP_CLOSED, CartWatch, add_to_cart, is_checkout_url
+from .shop_page import (NO_CHECK, PAGE_FAILED, RESERVE, SHOP_CLOSED, CartWatch, add_to_cart, is_checkout_url,
+                        is_login_url)
 
 MAX_TRIES = 3
 ASK_AGAIN_S = 30            # не чаще спрашиваем сайт об одной и той же монете
@@ -22,9 +25,19 @@ RUSH_S = 600                # первые минуты каталог пров�
 CALM_MS = 5000
 HOURS_S = 30                # как часто узнавать, открыт ли магазин
 HOURS_WAIT_S = 20           # то же, пока магазин закрыт: он может открыться раньше
+SLOW_S = 3                  # сайт думает дольше: говорим об этом человеку
+RENEW_LEAVE_S = 5           # столько даём сайту продлить вход, прежде чем открыть другую страницу
+LOGIN_SPARE_S = 1800        # вход должен действовать хотя бы столько после открытия магазина
+CAPTCHA_WITH_CART_S = 120   # капчу ждём недолго, если в корзине уже что-то лежит и время идёт
+LOOK_AGAIN_S = 10           # не чаще перепроверяем корзину, которая будто бы опустела
+COLLECT_MIN = 5             # дольше остальные монеты не собираем, если человек просил сразу к оплате
+MAX_LOST = 2                # столько раз за запуск собираем заново корзину, которую очистил сайт
 CART_PATH = "/en/cart"
+LOGIN_PATH = "/en/login"
 
 LOGIN_TEXT = "Войдите через ЭЦП в окне Chrome"
+CAPTCHA_TEXT = "Поставьте галочку «Я не робот» в окне Chrome"
+CLEANED = "Сайт сам убрал монеты из корзины. "
 
 
 class StopHunt(Exception):
@@ -78,6 +91,10 @@ class Hunt:
         self._login = False
         self._parked: str | None = None          # где бот оставил свою вкладку перед оплатой
         self._told_login: bool | None = None     # о каком состоянии входа человек уже знает
+        self.login_until: datetime | None = None    # сайт держит вход один час
+        self._want_login = False                 # человек нажал «Войти заново»
+        self._pool = ThreadPoolExecutor(3)
+        self._jobs: dict[str, Future] = {}       # вопросы сайту, на которые ещё нет ответа
         self._reset()
 
     def _reset(self):
@@ -91,6 +108,8 @@ class Hunt:
         self.closes: datetime | None = None
         self.hours_at = self.hours_ok = 0.0
         self.page_problem = ""
+        self.lost = 0                       # сколько раз сайт сам очистил корзину
+        self._look_again_at = 0.0
         self.closed: set[int] = set()       # больше не пробуем
         self.again_at: dict[int, float] = {}    # из них эти попробуем снова в указанное время
         self.spent = 0                      # на сколько тенге монет набрано за запуск
@@ -134,7 +153,8 @@ class Hunt:
         try:
             self.ctx = self.pw.chromium.launch_persistent_context(
                 user_data_dir=profile, channel=channel or None, headless=self.headless,
-                args=args, no_viewport=True)
+                args=args, no_viewport=True,
+                chromium_sandbox=True)       # иначе Chrome пишет, что его безопасность нарушена
         except Exception as e:
             text = str(e)
             log("Chrome не открылся:", text.splitlines()[0] if text else type(e).__name__)
@@ -171,6 +191,9 @@ class Hunt:
 
     def _work_page(self):
         """Вкладка бота. Вкладку, где человек платит, бот никогда не уводит."""
+        end = time.time() + RENEW_LEAVE_S
+        while self.cart.renewing and time.time() < end:
+            self.hold(50)                    # уйти со страницы сейчас значит потерять вход
         p = self.page
         if p.is_closed() or p in self.cart_tabs or is_checkout_url(p.url) \
                 or (self._parked is not None and p.url != self._parked):
@@ -217,6 +240,8 @@ class Hunt:
                 return
             if cmd == "stop":
                 raise StopHunt
+            if cmd == "login":
+                self._want_login = True
             if cmd == "checkout" and self.has_cart:
                 raise GoCheckout
 
@@ -228,24 +253,71 @@ class Hunt:
             return self._login
         self._login_checked = time.time()
         self.cart.refresh()
-        tokens = {c["name"]: c["value"] for c in self.ctx.cookies(api.SITE)
-                  if c["name"] in ("access_token", "refresh_token") and c.get("value")}
-        token = tuple(sorted(tokens.items())) or None
-        if self.cart.authorized is False:
+        cookies = {c["name"]: c for c in self.ctx.cookies(api.SITE)
+                   if c["name"] in ("access_token", "refresh_token") and c.get("value")}
+        main = cookies.get("access_token")   # без него сайт считает, что входа нет
+        token = tuple(sorted((k, c["value"]) for k, c in cookies.items())) if main else None
+        if self.cart.authorized is False or self.cart.denied():
             self._bad_token = token          # сайт отверг этот вход, ждём нового
+            self.cart.forget_login()
         elif self.cart.authorized:
             self._bad_token = None
         self.cart.authorized = None
         self._login = token is not None and token != self._bad_token
-        self.state.update(login=self._login)
+        ends = main.get("expires", -1) if main and self._login else -1
+        self.login_until = from_computer(ends) if ends > 0 else None
+        self.state.update(login=self._login, clock=clock_error(),
+                          login_until=self.login_until.isoformat() if self.login_until else None)
         return self._login
 
     def _login_rejected(self):
         self.cart.authorized = False
         self._login_checked = 0
 
+    def _open_login(self):
+        """Открывает страницу входа. Старый вход стирает, иначе сайт на неё не пустит."""
+        self._want_login = False
+        self._login_checked = 0
+        try:
+            for name in ("access_token", "refresh_token"):
+                self.ctx.clear_cookies(name=name)
+            self.cart.forget_login()
+            self._bad_token = None
+            page = next((p for p in self._pages() if is_login_url(p.url)), None) or self._work_page()
+            if not is_login_url(page.url):
+                page.goto(api.SITE + LOGIN_PATH, wait_until="domcontentloaded", timeout=20000)
+            self._show(page)
+        except BrowserGone:
+            raise
+        except Exception as e:
+            log("страница входа не открылась:", type(e).__name__)
+
+    def _show(self, page):
+        """Выводит Chrome с этой вкладкой поверх других окон."""
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        if not self.headless:
+            raise_browser()
+
+    def _captcha(self, on: bool):
+        """Капчу проходит только человек. Бот зовёт его и ничего не трогает."""
+        self.state.update(captcha=on)
+        if on:
+            self._show(self.page)
+            notify("kazcoins: нужна ваша помощь", CAPTCHA_TEXT)
+        else:
+            log("капчи больше нет на экране")
+
     def _ask_login(self) -> bool:
         """Сообщает о смене состояния входа. Возвращает текущее."""
+        if self._want_login and not self.has_cart:
+            log("вход заново по просьбе человека")
+            self._open_login()
+            self._told_login = False
+            self.state.update(message=LOGIN_TEXT)
+        self._want_login = False
         now, was = self.logged_in(), self._told_login
         if now != was:
             self._told_login = now
@@ -256,6 +328,8 @@ class Hunt:
                 text = LOGIN_TEXT if was is None else "Вход истёк. " + LOGIN_TEXT
                 self.state.update(message=text)
                 notify("kazcoins", text)
+                if not self.has_cart:
+                    self._open_login()
         return now
 
     # ------------------------------------------------------------ этапы
@@ -265,8 +339,12 @@ class Hunt:
         login = None
         after_run = self.state.get("stage") == "finished"     # итог прошлого запуска не стираем
         while True:
+            if self._want_login:
+                self._open_login()
             if (now := self.logged_in()) != login:
                 login = self._told_login = now
+                if not now and not self.done and not self.has_cart:
+                    self._open_login()
                 self.state.update(stage="ready" if now else "login", message=LOGIN_TEXT if not now
                                   else self.state.get("message") if after_run else "")
                 after_run = False
@@ -278,6 +356,8 @@ class Hunt:
                 continue
             if cmd == "stop":
                 raise StopHunt
+            if cmd == "login":
+                self._want_login = True
             if cmd == "start":
                 return args
 
@@ -322,7 +402,9 @@ class Hunt:
 
     def _look_hours(self) -> dict | None:
         """Спрашивает сайт, открыт ли магазин. Если он молчит, верим прошлому ответу."""
-        hours = api.working_hours()
+        return self._take_hours(api.working_hours())
+
+    def _take_hours(self, hours: dict | None) -> dict | None:
         self.hours_at = time.time()
         if hours is not None or self.is_open is None:
             self.is_open = api.is_open(hours)
@@ -330,6 +412,10 @@ class Hunt:
             self.hours_ok = self.hours_at
             self.was_open = self.was_open or self.is_open
             self.closes = day_time(now_almaty(), hours.get("close_time"))
+            text = notice(hours)
+            if text and text != self.state.get("notice"):
+                log("объявление магазина:", text)
+            self.state.update(notice=text)
             if self.by_shop:
                 later = self.closes and self.closes > now_almaty()      # может работать и дольше своих часов
                 self.state.update(until=self.closes.isoformat() if later else None)
@@ -433,6 +519,9 @@ class Hunt:
                 log("страница магазина не открылась:", type(e).__name__)
         if not login:
             problems.append(LOGIN_TEXT)
+        elif self.login_until and self.login_until < now_almaty() + timedelta(seconds=max(0, left) + LOGIN_SPARE_S):
+            problems.append(f"Вход закончится в {self.login_until:%H:%M}: сайт держит его один час. "
+                            "Нажмите «Войти заново», пока магазин закрыт")
         self.state.update(problem=problems[0] if problems else "")
         if problems:
             notify("kazcoins: есть проблема", "; ".join(problems))
@@ -486,13 +575,14 @@ class Hunt:
 
     def _search(self, o):
         flt = make_filter(o)
-        soon = api.soon_on_sale_ids()
+        soon: set[int] = set()
         if self.deadline is None and not self.by_shop:
             self.deadline = now_almaty() + timedelta(minutes=o.max_minutes)
-        was, soon_at = None, time.time()
+        was, soon_at = None, 0.0
         self.hours_at = 0.0
+        self._jobs.clear()
         rush_end = time.time() + (0 if self.done else RUSH_S)
-        errors = 0
+        errors = misses = 0
         log(f"ищу: проверяю каталог каждые {o.interval_ms} мс, "
             + ("пока магазин открыт" if self.by_shop else f"до {self.deadline:%H:%M}"))
 
@@ -501,32 +591,39 @@ class Hunt:
                 log("время на поиск остальных монет вышло")
                 return
             login = self._ask_login()
+            self._cart_cleaned()
             self.state.update(stage="searching")
 
+            # Всё спрашиваем сразу: в первые минуты после открытия сайт отвечает медленно.
             if not self.is_open or time.time() - self.hours_at > HOURS_S:
-                self._look_hours()
-                if login:
-                    self.state.update(message="" if self.is_open else SHOP_CLOSED + ". Продолжаю ждать")
-                if self.is_open != was:
-                    was = self.is_open
-                    log("магазин открыт, ищу" if was else "магазин закрыт, жду")
-                    if was:
-                        rush_end = time.time() + (0 if self.done else RUSH_S)
+                self._later("hours", api.working_hours)
             if time.time() - soon_at > HOURS_S:
                 soon_at = time.time()
-                soon = api.soon_on_sale_ids() or soon
-
+                self._later("soon", api.soon_on_sale_ids)
             try:
-                coins = api.catalogue()
+                coins = self._catalogue()
                 errors = 0
                 self.state.update(problem=self.page_problem)
+            except (StopHunt, GoCheckout, BrowserGone):
+                raise
             except Exception as e:
                 errors += 1
                 log("каталог не ответил:", e)
                 if errors == 3:
                     self.state.update(problem=self._explain_network())
-                self.pump(2000)
+                if self.has_cart and not o.after_first_minutes and errors > 1:
+                    return                   # корзина важнее: на оплату всего 15 минут
+                self.pump(1000)
                 continue
+            if self._ready("hours", wait=self.is_open is None):
+                self._take_hours(self._jobs.pop("hours").result())
+            if self._ready("soon"):
+                soon = self._jobs.pop("soon").result() or soon
+            if self.is_open != was:
+                was = self.is_open
+                log("магазин открыт, ищу" if was else "магазин закрыт, жду")
+                if was:
+                    rush_end = time.time() + (0 if self.done else RUSH_S)
 
             # Монета закончилась и появилась снова или прошло время: попытки начинаются заново.
             for c in coins:
@@ -536,7 +633,10 @@ class Hunt:
                     self.closed.discard(cid)
                     self.tries.pop(cid, None)
 
-            found = pick(coins, flt, now_almaty().date(), soon, exclude=self.closed)
+            fits = pick(coins, flt, now_almaty().date(), soon)
+            found = [c for c in fits if c["id"] not in self.closed]
+            if login:
+                self.state.update(message=self._nothing_to_take(fits, o))
             first = plan.arrange(found, o.order,
                                  lambda c: plan.wanted(c, o.qty == "max", self.cart.limits, o.pick))
             fresh = [c for c in first[:self._room(o)] if c["id"] not in self.announced]
@@ -552,14 +652,21 @@ class Hunt:
             if p.left != self._left:
                 self._left = p.left
                 self.state.update(left=[{"id": i, "reason": why} for i, why in p.left.items()])
+            if self.has_cart and not p.steps and not o.after_first_minutes:
+                log("больше сейчас брать нечего, открываю корзину")
+                return
             for step in p.steps:
                 late = self.search_until and now_almaty() >= self.search_until
                 if late or self._over() or not self.logged_in():
                     break
                 if not self._try(step, o):
+                    misses += 1
+                    if self.has_cart and not o.after_first_minutes and misses > 1:
+                        return               # страницы не открываются, а время на оплату идёт
                     self.hours_at = 0.0      # магазин закрылся или страница не открылась
                     self.pump(3000)
                     break
+                misses = 0
             if self.spent and p.over_budget and not p.steps:
                 log("на оставшуюся сумму больше ничего не купить")
                 self.no_money = True
@@ -570,6 +677,86 @@ class Hunt:
             pause = o.interval_ms if time.time() < rush_end else max(o.interval_ms, CALM_MS)
             self.pump(int(max(300, pause * random.uniform(1.0, 1.3))))
         log(self._why_over().lower())
+
+    def _later(self, name: str, ask):
+        """Спрашивает сайт, не останавливая поиск."""
+        if name not in self._jobs:
+            self._jobs[name] = self._pool.submit(ask)
+
+    def _ready(self, name: str, wait: bool = False) -> bool:
+        while wait and name in self._jobs and not self._jobs[name].done():
+            self.pump(30)
+        return name in self._jobs and self._jobs[name].done()
+
+    def _catalogue(self) -> list[dict]:
+        """Каталог. Пока сайт думает, бот слушает команды."""
+        self._later("coins", api.catalogue)
+        since, told = time.time(), False
+        while not self._ready("coins"):
+            self.pump(30)
+            if not told and time.time() - since > SLOW_S:
+                told = True
+                log("сайт отвечает медленно, жду")
+                self.state.update(problem="Сайт отвечает медленно, жду ответа")
+        return self._jobs.pop("coins").result()
+
+    def _nothing_to_take(self, fits: list[dict], o) -> str:
+        """Почему сейчас нечего класть в корзину."""
+        if not self.is_open:
+            return SHOP_CLOSED + ". Продолжаю ждать"
+        if fits or self.has_cart or self.done:
+            return ""
+        return ("Отмеченных монет" if o.pick else "Подходящих монет") + " сейчас нет в наличии. Проверяю дальше"
+
+    def _cart_cleaned(self) -> bool:
+        """Сайт сам убрал монеты из корзины. True, если бот готов положить их снова."""
+        if not self.cart.emptied or not self.added or time.time() < self._look_again_at or not self.logged_in():
+            return False
+        if self._reserve_over():
+            self.cart.emptied = False
+            return False
+        listed = self._look_into_cart()
+        self._look_again_at = time.time() + LOOK_AGAIN_S
+        if listed is None:                   # вход истёк или сайт молчит: спросим позже
+            return False
+        self.cart.emptied = False
+        if listed:
+            self.cart.count = max(self.cart.count or 0, 1)
+            return False
+        self.lost += 1
+        again = self.lost <= MAX_LOST and not self._over()
+        text = CLEANED + ("Кладу их снова" if again else "Проверьте корзину и вход в Chrome")
+        notify("kazcoins: корзина опустела", text)
+        if not again:
+            self.state.update(problem=text)
+            return False
+        for c in self.added:
+            self.closed.discard(c["id"])
+            self.spent -= c["qty"] * (plan.number(c.get("price")) or 0)
+        self._new_cart()
+        self.cart.reserved_until = None
+        self.state.update(added=[], unsure=False, failed=[], cart_until=None, search_until=None)
+        return True
+
+    def _look_into_cart(self) -> int | None:
+        """Сколько филиалов в корзине на самом деле. None, если узнать не вышло. После этой страницы
+        и сам сайт перестаёт считать, что убранные монеты лежат в корзине."""
+        parked = self._parked is not None
+        page, self.cart.listed = self._work_page(), None
+        try:
+            page.goto(api.SITE + CART_PATH, wait_until="domcontentloaded", timeout=20000)
+            end = time.time() + 8
+            while self.cart.listed is None and time.time() < end and not is_login_url(page.url):
+                self.hold(100)
+                self.cart.refresh()
+            page.goto(f"{api.SITE}/en/catalog", wait_until="domcontentloaded", timeout=20000)
+        except BrowserGone:
+            raise
+        except Exception as e:
+            log("корзину проверить не удалось:", type(e).__name__)
+        if parked:
+            self._parked = page.url
+        return self.cart.listed
 
     def _try(self, step: plan.Step, o) -> bool:
         """False, если сейчас нельзя купить вообще ничего."""
@@ -590,15 +777,16 @@ class Hunt:
         places = () if self.blind else step.places
         pinned = self.branch if single and not places else None
         r = add_to_cart(self._work_page(), coin, o.qty == "max" or ask is not None, o.branch or pinned, self.pump, self.hold,
-                        self.cart, on_captcha=lambda on: self.state.update(captcha=on),
-                        places=places, several=o.branch_mode == "many", cap=cap)
+                        self.cart, on_captcha=self._captcha, places=places,
+                        several=o.branch_mode == "many", cap=cap,
+                        captcha_s=CAPTCHA_WITH_CART_S if self.has_cart else None)
 
         if r.status == "wait":
             log(f"{name}: {r.reason}")
             self.page_problem = "" if r.reason == SHOP_CLOSED else r.reason
             self.state.update(stage="searching", problem=self.page_problem)
             return False
-        self.page_problem = ""
+        self.page_problem = r.reason if r.reason == NO_CHECK else ""
         if r.status == "added":
             self.closed.add(cid)
             self.failed.pop(cid, None)
@@ -654,9 +842,10 @@ class Hunt:
                 self.cart_tabs[p] = p.url
         if self.state.get("cart_until") is None:
             self.state.update(cart_until=(now_almaty() + RESERVE).isoformat())
-        if self.search_until is None and o.after_first_minutes > 0:
-            self.search_until = now_almaty() + timedelta(minutes=o.after_first_minutes)
-            self.state.update(search_until=self.search_until.isoformat())
+        if self.search_until is None:
+            self.search_until = now_almaty() + timedelta(minutes=o.after_first_minutes or COLLECT_MIN)
+            if o.after_first_minutes:
+                self.state.update(search_until=self.search_until.isoformat())
 
     def _checkout(self, open_cart: bool, go_on: bool = False) -> bool:
         """Дальше платит человек. Бот ждёт, пока он закроет Chrome. Если go_on, то после
@@ -678,11 +867,23 @@ class Hunt:
             + ("После оплаты продолжу поиск" if go_on else "Поиск закончен, Chrome больше не трогаю"))
         if self.has_cart and (open_cart or more):
             notify("kazcoins: пора платить", f"В корзине {pieces} шт. На оплату около 15 минут")
-        seen = False                         # сайт уже говорил, что корзина не пустая
+        seen = bool(self.cart.count)         # сайт уже говорил, что корзина не пустая
+        login = True
         try:
             while True:
                 self.hold(300)
                 self.cart.refresh()
+                if self._cart_cleaned():
+                    self.awake.on()
+                    return True
+                if self.has_cart and (now := self.logged_in()) != login:
+                    login = now
+                    self.state.update(problem="" if now else "Вход истёк. " + LOGIN_TEXT + ", корзину открою сам")
+                    if now:
+                        log("вход выполнен, открываю корзину")
+                        self._show_cart()
+                    else:
+                        notify("kazcoins: войдите заново", "Вход истёк. " + LOGIN_TEXT)
                 if self.cart.reserved_until:
                     self.state.update(cart_until=self.cart.reserved_until.isoformat())
                 seen = seen or bool(self.cart.count)
@@ -715,6 +916,6 @@ class Hunt:
                 resp = tab.goto(api.SITE + CART_PATH, wait_until="domcontentloaded", timeout=20000)
                 if resp is not None and resp.status >= 400:
                     log("не нашёл страницу корзины, откройте корзину на сайте сами")
-            tab.bring_to_front()
+            self._show(tab)
         except Exception as e:
             log("корзина не открылась, откройте её на сайте сами:", type(e).__name__)

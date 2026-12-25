@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from kazbot.plan import BY_STOCK, city
-from kazbot.schedule import now_almaty, shop_start
+from kazbot.schedule import notice, now_almaty, shop_start
 
 from .settings import Settings
 
@@ -68,7 +68,9 @@ def dial(st: dict | None, now: datetime | None = None) -> Dial:
             return Dial(clock(pay), "примерно осталось на оплату",
                         max(1, min(REEDS, math.ceil(pay / 900 * REEDS))), "cart")
         if st["busy"]:
-            start, timer = _left(st, "start_at", now), _left(st, "timer_until", now)
+            timer = _left(st, "timer_until", now)
+            # Магазин может открыться раньше срока, тогда бот уже ищет.
+            start = None if st["stage"] in ("searching", "adding") else _left(st, "start_at", now)
             if timer is not None and st["stage"] in ("opening", "login", "waiting", "searching", "adding"):
                 return Dial(clock(timer), "осталось по таймеру",
                             max(0, min(REEDS, math.ceil(timer / 60 / st["timer_min"] * REEDS))),
@@ -87,7 +89,8 @@ def headline(st: dict | None, now: datetime | None = None) -> tuple[str, str]:
     if not st:
         return "Бот не запущен", "Проверьте настройки и нажмите «Запустить». Войти можно заранее."
     if st["captcha"]:
-        return "Нужна ваша помощь", "Поставьте галочку «Я не робот» в окне Chrome"
+        return "Нужна ваша помощь", ("Поставьте галочку «Я не робот» в окне Chrome. "
+                                     "Без неё сайт не положит монету в корзину")
     stage = st["stage"]
     text = st["message"]
     ends = [datetime.fromisoformat(x) for x in (st["until"], st.get("timer_until")) if x]
@@ -118,6 +121,47 @@ def headline(st: dict | None, now: datetime | None = None) -> tuple[str, str]:
         text = text or (f"Ищу дальше до {till}. Прошлый заказ можно спокойно оплачивать" if st["done"] else
                         f"Работаю до {till}. Можно свернуть окно, но не закрывать Chrome")
     return title, "" if text.strip(".") == title else text
+
+
+def login_text(st: dict | None) -> tuple[str, bool | None]:
+    """(что известно о входе, хорошо ли это)."""
+    if not st or st["login"] is None:
+        return "Вход не проверен", None
+    if not st["login"]:
+        return "Нет входа", False
+    until = st.get("login_until")
+    return "Вход выполнен" + (f", действует до {datetime.fromisoformat(until):%H:%M}" if until else ""), True
+
+
+def login_ends_early(st: dict | None, now: datetime | None = None, hours: dict | None = None) -> str:
+    """Магазин ещё закрыт, а вход к открытию закончится."""
+    now = now or now_almaty()
+    if not st or not st["login"] or st["stage"] not in ("ready", "waiting") or not st.get("login_until"):
+        return ""
+    until, start = (datetime.fromisoformat(st[k]) if st.get(k) else None for k in ("login_until", "start_at"))
+    if not start and hours:
+        start = shop_start(now, hours)[0]
+    if not start or start <= now or until >= start + timedelta(minutes=30):
+        return ""
+    return (f"Сайт держит вход один час, этот закончится в {until:%H:%M}. Войдите заново минут за десять "
+            f"до открытия, в {start - timedelta(minutes=10):%H:%M}")
+
+
+def clock_text(late: int, windows: bool) -> str:
+    """Предупреждение о часах компьютера. late: на сколько секунд они отстают, меньше нуля: спешат."""
+    if abs(late) < 90:
+        return ""
+    hours, minutes = divmod(round(abs(late) / 60), 60)
+    size = " ".join(x for x in (f"{hours} ч" if hours else "", f"{minutes} мин" if minutes else "") if x)
+    fix = ("Параметры, «Время и язык», часовой пояс (UTC+05:00) Астана, кнопка «Синхронизировать»" if windows else
+           "Системные настройки, «Основные», «Дата и время», часовой пояс Астана")
+    return (f"Часы компьютера {'отстают' if late > 0 else 'спешат'} на {size}. Бот работает по часам магазина, "
+            f"но сайту и ЭЦП это может мешать. Исправьте: {fix}")
+
+
+def announcement(st: dict | None, hours: dict | None) -> str:
+    text = (st or {}).get("notice") if st and st["busy"] else notice(hours)
+    return f"Объявление магазина: {text}" if text else ""
 
 
 def planned_start(s: Settings, now: datetime | None = None, hours: dict | None = None) -> str:

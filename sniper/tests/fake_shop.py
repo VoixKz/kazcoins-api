@@ -5,26 +5,33 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from kazbot.schedule import now_almaty
 
 # Ведёт себя как настоящая страница монеты (по её коду от 22.12.2026): надпись на кнопке прячется
 # в узком окне, лимит виден только в окне выбора филиала, «+» есть и там, где монеты нет,
 # а со второй штуки страница спрашивает у сайта, хватает ли монет.
+# По коду от 25.12.2026: на отказ 401 страница сама продлевает вход и повторяет запрос, а на отказ 403
+# показывает галочку «Я не робот» вместо кнопки и повторяет запрос, когда человек её поставит.
 COIN_PAGE = """<!doctype html><meta charset=utf-8><title>Coin</title>
 <style>.t{display:none} @media(min-width:1600px){.t{display:inline}}</style>
 <h1>%(name)s</h1>
 <table><tbody><tr><td>Metal</td><td>Silver</td></tr><tr><td>Weight</td><td>31 g</td></tr></tbody></table>
 <div id=buy></div><div id=root></div>
+<div class="grecaptcha-badge"><iframe src="/recaptcha/api2/anchor?size=invisible" width=70 height=60></iframe></div>
 <h2>See also</h2><button>i</button><button>Buy now</button>
 <script>
 const ID=%(id)s, MODE=%(mode)s, OPEN=%(open)s, IN_CART=%(in_cart)s;
-let ROWS=[], LIMIT=0, busy=-1; const n={};
+let ROWS=[], LIMIT=0, busy=-1, robot=false; const n={};
 if(OPEN) document.getElementById('buy').innerHTML = `<button onclick="toBasket()">i<span class=t>`+
  (IN_CART?'Added To Basket':'To Basket')+'</span></button><button>Buy now</button>';
 async function ask(url, body){
  const r=await fetch(url, body?{method:'POST',body:JSON.stringify(body)}:{});
- if(r.status===401){ location='/en/login'; await new Promise(()=>{}); }
- return r; }
+ if(r.status!==401) return r;
+ if((await fetch('/api/v2/refresh-token',{method:'POST',body:'{}'})).ok) return ask(url, body);
+ document.cookie='access_token=; Max-Age=0; path=/'; location='/en/login'; await new Promise(()=>{}); }
 async function toBasket(){
  if(IN_CART){ location='/en/cart'; return; }
  if(!document.cookie.includes('access_token')){ location='/en/login?redirect=/catalog/'+ID; return; }
@@ -38,8 +45,10 @@ function draw(){ document.getElementById('root').innerHTML =
  `<div class="ant-modal-wrap"><div class="ant-modal"><table><thead><tr><th>Branches</th><th>Limit ${LIMIT} pcs.</th></tr></thead><tbody>`+
  ROWS.map((r,i)=>`<tr><td>${r.name}</td><td><div>`+(n[i]?`<button onclick="n[${i}]--;draw()">-</button><div>${n[i]}</div>`:'')+
  `<button class="${busy===i?'ant-btn-loading':''}" ${total()>=LIMIT?'disabled':''} onclick="plus(${i})">+</button></div></td></tr>`).join('')+
- `</tbody></table><div class="ant-modal-footer"><button class="ant-btn-primary" ${total()?'':'disabled'} onclick="add()">Add To Basket</button>`+
- '<button>Cancel</button></div></div></div>'; }
+ `</tbody></table><div class="ant-modal-footer">`+(robot?'<iframe src="/recaptcha/api2/anchor?size=normal" width=304 height=78></iframe>':
+ `<button class="ant-btn-primary" ${total()?'':'disabled'} onclick="add(3)">Add To Basket</button>`)+
+ '<button onclick="root.innerHTML=String()">Cancel</button></div></div></div>'; }
+window.onmessage=e=>{ if(e.data==='ticked') add(2); };
 async function plus(i){
  if(busy===i) return;
  if(!n[i]){ n[i]=1; draw(); return; }
@@ -47,17 +56,21 @@ async function plus(i){
  const r=await ask('/api/cart/v2/available/up',{branch_id:ROWS[i].id,coin_id:ID,current_count:n[i],count:1});
  busy=-1; if(r.ok) n[i]++; else note((await r.json()).message);
  draw(); }
-async function add(){
+async function add(version){
  if(MODE==='silent') return;
  const branches=Object.entries(n).filter(e=>e[1]>0).map(([i,c])=>({branch_id:ROWS[i].id,count:c}));
- const r=await ask('/api/cart/add/'+ID,{branches});
+ const r=await ask('/api/cart/add/'+ID,{branches,recaptcha_version:version});
+ if(r.status===403){ if(version===3) setTimeout(()=>{ robot=true; draw(); },300); else note("You didn't passed validation"); return; }
  if(!r.ok){ note((await r.json()).message); return; }
  document.getElementById('root').innerHTML = MODE==='quiet_ok' ? '' : '<div>Goods are successfully added</div>';
  if(MODE==='redirect') location='/en/checkout';
  fetch('/api/cart/v2/count');
 }
 </script>"""
-CART_PAGE = """<h1>Basket</h1><script>setInterval(()=>fetch('/api/cart/v2/count'),300)</script>"""
+CART_PAGE = """<h1>Basket</h1><script>fetch('/api/cart/v2');setInterval(async()=>{
+ const r=await fetch('/api/cart/v2/count');
+ if(r.ok && (await r.json()).pay) fetch('/api/order',{method:'POST',body:'{}'}); },300)</script>"""
+CAPTCHA = """<!doctype html><input type=checkbox id=recaptcha-anchor onclick="parent.postMessage('ticked','*')"> Я не робот"""
 
 
 class FakeShop:
@@ -75,6 +88,11 @@ class FakeShop:
         self.hits: list[str] = []
         self.auto_login = False     # главная страница сразу выдаёт вход
         self.session = 1            # действует только вход с этим номером
+        self.renews = False         # продлевает ли сайт вход, который перестал действовать
+        self.renew_s = 0.0          # сколько думает, прежде чем продлить
+        self.answers = threading.Event()        # ответы на add_mode "slow" придут, когда он наступит
+        self.notice = ""            # объявление магазина
+        self.pay = False            # человек на странице корзины оформляет заказ
 
     def add_coin(self, id: int, prod: str = "2026-12-22", branches=("Astana branch",), **kw):
         self.coins.append({"id": id, "name": f"COIN {id}", "series": {"id": 1, "name_": "S"},
@@ -135,7 +153,13 @@ class FakeShop:
                                        "pagination": {}})
                 if path == "/api/working-hours":
                     return self.reply({"data": {"status": shop.open, "start_time": "10:00:00",
-                                                "close_time": shop.closes}})
+                                                "close_time": shop.closes, "text": shop.notice}})
+                if path == "/recaptcha/api2/anchor":
+                    return self.reply(CAPTCHA)
+                if path == "/api/cart/v2":
+                    rows = [{"branch": {"name": c["branch"]}, "carts": [
+                        {"coin": {"id": c["coin"]}, "count": c["count"], "reserved_at": c["at"]}]} for c in shop.cart]
+                    return self.reply({"data": rows} if self.logged else {}, 200 if self.logged else 401)
                 if path == "/api/release-plans/soon-on-sale":
                     return self.reply({"data": []})
                 if path.startswith("/api/cart/v2/calculate/order/limit/"):
@@ -144,13 +168,16 @@ class FakeShop:
                 m = re.fullmatch(r"/api/coin/(\d+)(/quantity)?", path)
                 if m and m.group(2):
                     return self.reply(shop.stock(int(m.group(1)), page=True) if self.logged else {},
-                                      200 if self.logged else 403)
+                                      200 if self.logged else
+                                      401 if "access_token=" in (self.headers.get("Cookie") or "") else 403)
                 if m:
                     return self.reply({"data": {"id": int(m.group(1)), "branch_quantity":
                                                 shop.stock(int(m.group(1))) if shop.stock_answer == "list"
                                                 else {"quantity": 5}}})
                 if path == "/api/cart/v2/count":
-                    return self.reply({"data": len(shop.cart)}, 200 if self.logged else 401)
+                    total = sum(c["count"] for c in shop.cart)
+                    return self.reply({"data": {"total_count": total}, "pay": shop.pay} if self.logged else {},
+                                      200 if self.logged else 401)
                 if path == "/en/login":
                     if "ok=1" in self.path:
                         shop.session += 1
@@ -178,6 +205,15 @@ class FakeShop:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 shop.hits.append("POST " + self.path)
+                if self.path == "/api/order":
+                    shop.cart.clear()
+                    shop.pay = False
+                    return self.reply({"data": {"id": 1}})
+                if self.path == "/api/v2/refresh-token":
+                    time.sleep(shop.renew_s)
+                    if not shop.renews:
+                        return self.reply({}, 401)
+                    return self.reply({}, Set_Cookie=f"access_token={shop.session}; Path=/; Max-Age=3600")
                 if self.path == "/api/cart/v2/available/up":
                     d = json.loads(body)
                     names = list({"Empty branch": 0, **shop.branches.get(d["coin_id"], {})}.values())
@@ -188,6 +224,11 @@ class FakeShop:
                 mode = shop.mode(cid)
                 if mode == "login" or not self.logged:
                     return self.reply({"message": "Unauthenticated"}, 401)
+                robot = json.loads(body).get("recaptcha_version") == 3
+                if mode == "captcha" and robot or mode == "captcha_bad":
+                    return self.reply({"message": "Forbidden"}, 403)
+                if mode == "slow":
+                    shop.answers.wait(20)
                 if mode == "error":
                     return self.reply({"message": "Server error"}, 500)
                 if mode == "limit":
@@ -198,7 +239,8 @@ class FakeShop:
                     return self.reply({"message": "Insufficient quantity of goods in stock"}, 422)
                 for name, _, count in sent:
                     page_name = shop.rename(name) if name != "Empty branch" else name
-                    shop.cart.append({"coin": cid, "branch": page_name, "count": count})
+                    shop.cart.append({"coin": cid, "branch": page_name, "count": count,
+                                      "at": f"{now_almaty():%Y-%m-%d %H:%M:%S}"})
                 self.reply({"message": "Success"})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)

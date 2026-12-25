@@ -10,18 +10,23 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from . import api
-from .osutil import log, notify
+from .osutil import log
 from .plan import city, find_branch
 from .schedule import ALMATY
 
 BUTTON_WAIT_S = 8
 MODAL_WAIT_S = 8
 CONFIRM_WAIT_S = 40
-CAPTCHA_WAIT_S = 120
+CAPTCHA_WAIT_S = 300        # столько ждём человека, пока на экране капча
+CAPTCHA_LOAD_S = 20         # столько капча может появляться после отказа сайта
+CHECK_READY_S = 15          # столько ждём, пока на странице загрузится проверка Google
+SEND_WAIT_S = 20            # за это время страница должна хотя бы отправить запрос
+RENEW_WAIT_S = 10           # за это время сайт сам продлевает вход после отказа 401
 PLUS_WAIT_S = 4
 
 RESERVE = timedelta(minutes=15)
 SHOP_CLOSED = "Магазин сейчас закрыт"
+NO_CHECK = "сайт не отправил запрос: не загрузилась проверка Google. Проверьте VPN и антивирус"
 PAGE_FAILED = "Chrome не открывает сайт магазина, хотя интернет есть. Проверьте VPN и прокси"
 
 # Кнопка своей монеты: у похожих монет внизу страницы надписи нет. В узком окне сайт прячет
@@ -54,6 +59,8 @@ class CartWatch:
     """Читает ответы о корзине, которые сайт и так получает. Своих запросов не делает."""
 
     ADD = re.compile(r"/api/cart/add/(\d+)")
+    RENEW = "/api/v2/refresh-token"         # этим запросом сайт сам продлевает вход
+    ORDER = re.compile(r"/api/order(\?|$)")
 
     def __init__(self, ctx):
         self._finished: list = []
@@ -64,9 +71,56 @@ class CartWatch:
         self.stock: dict[int, dict[str, int]] = {}    # остатки в окне выбора филиала
         # {coin, status, message, count}; message = None, пока тело ответа не пришло
         self.adds: list[dict] = []
+        self.sent = 0                         # сколько раз страница отправляла монету в корзину
+        self.emptied = False                  # сайт убрал монеты: заказа не было, человек их не удалял
+        self.listed: int | None = None        # сколько филиалов в последнем списке корзины
+        self._asked: dict = {}                # вопросы о корзине: когда отправлены
+        self._changed_at = 0.0                # когда корзина менялась: ответы на вопросы до этого устарели
         self._by_request: dict = {}
+        self._adding: set = set()             # запросы без ответа
+        self._renewing: set = set()
+        self._denied_at: float | None = None  # сайт отказал во входе, но может его продлить
+        ctx.on("request", self._on_request)
         ctx.on("response", self._on_response)
         ctx.on("requestfinished", self._on_finished)
+        ctx.on("requestfailed", self._on_failed)
+
+    @property
+    def sending(self) -> bool:
+        """Монета прямо сейчас отправляется в корзину."""
+        return bool(self._adding)
+
+    @property
+    def renewing(self) -> bool:
+        """Сайт прямо сейчас продлевает вход. Уйти со страницы в этот момент значит его потерять."""
+        return bool(self._renewing)
+
+    def _on_request(self, req):
+        if req.method == "OPTIONS":
+            return
+        if self.ADD.search(req.url):
+            self.sent += 1
+            self._adding.add(req)
+        elif self.RENEW in req.url:
+            self._renewing.add(req)
+        elif self._about_cart(req):
+            self._asked[req] = time.time()
+
+    def _on_failed(self, req):
+        self._asked.pop(req, None)
+        self._done(req)
+
+    def _done(self, req):
+        self._adding.discard(req)
+        self._renewing.discard(req)
+
+    def denied(self) -> bool:
+        """Сайт отказал во входе и так его и не продлил."""
+        return self._denied_at is not None and not self._renewing and time.time() - self._denied_at > RENEW_WAIT_S
+
+    def forget_login(self):
+        """Отказ учтён. Следующий вход судим заново, а не по старому отказу."""
+        self.authorized = self._denied_at = None
 
     @staticmethod
     def _about_cart(req) -> bool:
@@ -76,18 +130,44 @@ class CartWatch:
         """Код ответа известен сразу. Тело здесь читать нельзя: если страница
         ушла на другой адрес, оно не придёт никогда и чтение зависнет."""
         req = resp.request
+        if self.RENEW in req.url and req.method != "OPTIONS":
+            self._renewing.discard(req)
+            self._denied_at = None
+            if resp.status >= 400:
+                self.authorized = False
+            return
+        if resp.status < 300 and (self.ORDER.search(req.url) and req.method == "POST"
+                                  or "/api/cart/v2/remove/" in req.url and req.method == "DELETE"):
+            self.count, self.emptied, self._changed_at = None, False, time.time()   # заказ или убрал человек
         if not self._about_cart(req):
             return
         m = self.ADD.search(resp.url)
         if m:
+            self._adding.discard(req)
             entry = {"coin": int(m.group(1)), "status": resp.status, "message": None,
-                     "count": self._sent_count(req)}
+                     "count": self._sent_count(req), "by_hand": self._after_captcha(req)}
             self.adds.append(entry)
             self._by_request[req] = entry
+            if resp.status < 300:
+                self.count, self.emptied, self._changed_at = max(self.count or 0, 1), False, time.time()
         if resp.status == 401:
-            self.authorized = False
+            if self._denied_at is None:
+                self._denied_at = time.time()
         elif resp.status < 400:
-            self.authorized = True
+            self.authorized, self._denied_at = True, None
+
+    @staticmethod
+    def _after_captcha(req) -> bool:
+        """Запрос отправлен после галочки «Я не робот», а не с первого раза."""
+        try:
+            return json.loads(req.post_data)["recaptcha_version"] == 2
+        except Exception:
+            return False
+
+    def _counted(self, n: int):
+        if n == 0 and self.count:
+            self.emptied = True
+        self.count = n
 
     @staticmethod
     def _sent_count(req) -> int | None:
@@ -102,6 +182,7 @@ class CartWatch:
     STOCK = re.compile(r"/api/coin/(\d+)/quantity")
 
     def _on_finished(self, req):
+        self._done(req)
         if self._about_cart(req) or self.STOCK.search(req.url):
             self._finished.append(req)
 
@@ -116,17 +197,22 @@ class CartWatch:
                 status, body = 0, None
             if entry is not None:
                 entry["message"] = str(body.get("message") or "") if isinstance(body, dict) else ""
+            if self._asked.pop(req, self._changed_at) < self._changed_at:
+                continue
             if status == 200 and self._about_coin(req.url, body):
                 continue
             if status != 200 or not isinstance(body, dict):
                 continue
             path, data = req.url.split("?")[0].rstrip("/"), body.get("data")
             if path.endswith("/api/cart/v2/count"):
-                n = data.get("count") if isinstance(data, dict) else data
+                n = data.get("total_count", data.get("count")) if isinstance(data, dict) else data
                 if isinstance(n, int):
-                    self.count = n
+                    self._counted(n)
             elif path.endswith("/api/cart/v2") and isinstance(data, list):
                 self._read_reserve(data)
+                self.listed = len(data)
+                if not data:
+                    self._counted(0)
 
     def _about_coin(self, url: str, body) -> bool:
         limit, stock = self.LIMIT.search(url), self.STOCK.search(url)
@@ -141,8 +227,9 @@ class CartWatch:
         return bool(limit or stock)
 
     def _read_reserve(self, items: list):
+        """Монеты лежат внутри филиалов: [{branch, carts: [{reserved_at, ...}]}]."""
         times = []
-        for it in items:
+        for it in [c for b in items if isinstance(b, dict) for c in b.get("carts") or [b]]:
             raw = it.get("reserved_at") if isinstance(it, dict) else None
             if not raw:
                 continue
@@ -264,15 +351,30 @@ def press_plus(row: dict, pump: Callable[[int], None]) -> bool:
     return False
 
 
-def captcha_visible(page) -> bool:
-    """Только видимая reCAPTCHA v2. Обычный значок v3 не считается."""
-    for sel in ("#recaptcha-anchor", "iframe[src*='recaptcha/api2/bframe']", "div.rc-imageselect"):
+def captcha_visible(page):
+    """Галочка «Я не робот» или задание с картинками, если они на экране, иначе None.
+    Значок reCAPTCHA в углу страницы есть всегда, это не капча: у него size=invisible."""
+    try:
+        for frame in page.locator("iframe[src*='recaptcha/']").all():
+            src = frame.get_attribute("src", timeout=500) or ""
+            if ("/anchor" in src and "size=invisible" not in src or "/bframe" in src) and frame.is_visible():
+                return frame
+    except Exception:
+        pass
+    return None
+
+
+def wait_check_ready(page, pump: Callable[[int], None]) -> bool:
+    """Ждёт, пока на странице загрузится проверка Google. Без неё кнопка сайта молча ломается."""
+    end = time.time() + CHECK_READY_S
+    while time.time() < end:
         try:
-            loc = page.locator(sel)
-            if loc.count() > 0 and loc.first.is_visible():
+            if page.evaluate("() => !document.querySelector(\"script[src*='recaptcha/api.js']\")"
+                             " || typeof (window.grecaptcha || {}).execute === 'function'"):
                 return True
         except Exception:
-            pass
+            return True
+        pump(100)
     return False
 
 
@@ -321,12 +423,14 @@ def choose_rows(rows: list[dict], branch: str | None, places, several: bool,
 def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
                 pump: Callable[[int], None], hold: Callable[[int], None],
                 cart: CartWatch, on_captcha: Callable[[bool], None] = lambda on: None,
-                places=(), several: bool = False, cap: int | None = None) -> AddResult:
+                places=(), several: bool = False, cap: int | None = None,
+                captcha_s: float | None = None) -> AddResult:
     """
     pump(ms) ждёт и может прерваться по команде «Остановить».
     hold(ms) ждёт без прерывания: после отправки надо узнать, чем кончилось.
     branch: только этот филиал. places: филиалы из расчёта, по очереди.
     several: недостающее добирать из других филиалов. cap: больше штук брать нельзя (сумма).
+    on_captcha(True) зовёт человека поставить галочку, captcha_s: сколько его ждать.
     """
     cid = coin["id"]
 
@@ -428,9 +532,10 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
             log(f"сайт отправил в корзину {n} шт., а не {got}")
         return AddResult("added", n or got, where, branches=[b for b, _ in parts])
 
+    if not wait_check_ready(page, pump):
+        return AddResult("retry", branch=where, reason=NO_CHECK)
     cart.refresh()
-    count_before = cart.count
-    adds_before = len(cart.adds)
+    adds_before, sent_before = len(cart.adds), cart.sent
     if not click_submit(page):
         escape()
         return AddResult("retry", branch=where, reason="не нашёл кнопку подтверждения")
@@ -438,45 +543,66 @@ def add_to_cart(page, coin: dict, want_max: bool, branch: str | None,
     # Дальше монета может оказаться в корзине, поэтому ждём без прерывания.
     submitted = time.time()
     end = submitted + CONFIRM_WAIT_S
-    captcha = refused = False
+    asked = 0.0                              # когда сайт попросил капчу
+    shown = denied = False
     result = None
-    while result is None and time.time() < end:
-        hold(150)
-        cart.refresh()
-        answer = next((a for a in cart.adds[adds_before:] if a["coin"] == cid), None)
-        if answer:
-            status, msg = answer["status"], answer["message"]
-            if status < 300:
-                result = added(answer["count"])
-            elif status == 401:
+    try:
+        while result is None and time.time() < end:
+            # Пока на экране капча, в корзину ничего не попадёт: здесь прерваться можно.
+            (pump if asked and not cart.sending else hold)(150)
+            cart.refresh()
+            answer = next((a for a in cart.adds[adds_before:] if a["coin"] == cid), None)
+            if answer:
+                status, msg = answer["status"], answer["message"]
+                if status < 300:
+                    result = added(answer["count"])
+                elif status == 401:          # сайт продлит вход и повторит запрос сам
+                    denied = True
+                    adds_before = len(cart.adds)
+                elif status == 403 and answer["by_hand"]:
+                    result = AddResult("retry", branch=where, reason="сайт не принял капчу, начинаю заново")
+                elif status == 403:          # сайт покажет капчу и после неё повторит запрос сам
+                    asked = asked or time.time()
+                    adds_before = len(cart.adds)
+                elif msg is not None or time.time() - submitted > 3:
+                    msg = msg or f"ошибка {status}"
+                    if "limit" in msg.lower() or "лимит" in msg.lower():
+                        result = AddResult("never", branch=where, reason="лимит на человека исчерпан")
+                    else:
+                        result = AddResult("retry", branch=where, reason=f"сайт отказал: {msg}")
+            if result:
+                break
+            if is_login_url(page.url) or denied and cart.denied():
                 result = AddResult("login", reason="сайт просит войти")
-            elif status == 403:
-                refused = True               # сайт покажет капчу и повторит запрос сам
-                adds_before = len(cart.adds)
-            elif msg is not None or time.time() - submitted > 3:
-                msg = msg or f"ошибка {status}"
-                if "limit" in msg.lower() or "лимит" in msg.lower():
-                    result = AddResult("never", branch=where, reason="лимит на человека исчерпан")
-                else:
-                    result = AddResult("retry", branch=where, reason=f"сайт отказал: {msg}")
-        if result:
-            break
-        if is_login_url(page.url):
-            result = AddResult("login", reason="сайт просит войти")
-        elif (is_checkout_url(page.url)
-              or (count_before is not None and (cart.count or 0) > count_before)
-              or page.locator("text=/successfully added|успешно добавлен/i").count() > 0):
-            result = added()
-        elif not captcha and captcha_visible(page):
-            captcha = True
-            end = time.time() + CAPTCHA_WAIT_S
-            on_captcha(True)
-            notify("kazcoins", "Поставьте галочку «Я не робот» в окне Chrome")
-    if captcha:
-        on_captcha(False)
+            elif is_checkout_url(page.url) or page.locator("text=/successfully added|успешно добавлен/i").count() > 0:
+                result = added()
+            elif not shown and (box := captcha_visible(page)):
+                shown, asked = True, asked or time.time()
+                end = time.time() + (captcha_s or CAPTCHA_WAIT_S)
+                try:
+                    box.scroll_into_view_if_needed(timeout=1000)
+                except Exception:
+                    pass
+                log("сайт просит поставить галочку «Я не робот», жду человека")
+                on_captcha(True)
+            elif asked and not shown and time.time() - asked > CAPTCHA_LOAD_S:
+                result = AddResult("retry", branch=where, reason=NO_CHECK)
+            elif shown and cart.sending:
+                end = max(end, time.time() + CONFIRM_WAIT_S)
+            elif shown and not modal_open(page):
+                hold(1000)                   # окно закрывается и само, когда монета уже в корзине
+                cart.refresh()
+                if not cart.adds[adds_before:] and not cart.sending:
+                    result = AddResult("retry", branch=where, reason="окно с капчей закрыли")
+            elif not asked and not denied and cart.sent == sent_before and time.time() - submitted > SEND_WAIT_S:
+                result = AddResult("retry", branch=where, reason=NO_CHECK)
+    finally:
+        if shown:
+            on_captcha(False)
     if result is None:
-        result = (AddResult("retry", branch=where, reason="капча не пройдена")
-                  if captcha or refused else
+        result = (AddResult("retry", branch=where, reason="капча не пройдена") if asked else
+                  AddResult("login", reason="сайт просит войти") if denied else
+                  AddResult("retry", branch=where, reason=NO_CHECK) if cart.sent == sent_before else
                   AddResult("unsure", got, where, "сайт не ответил, проверьте корзину"))
     if result.status in ("retry", "never"):
         escape()

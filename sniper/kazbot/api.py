@@ -11,6 +11,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+from .schedule import trust_shop
+
 ASK_AT_ONCE = 4                         # больше одновременных запросов сайту не шлём
 API = os.environ.get("KAZCOINS_API", "https://api-kazcoins.nationalbank.kz").rstrip("/")
 SITE = os.environ.get("KAZCOINS_SITE", "https://kazcoins.nationalbank.kz").rstrip("/")
@@ -23,19 +25,22 @@ except Exception:
     _SSL_CTX = ssl.create_default_context()
 
 
-def api_get(path: str, timeout: float = 10.0):
+def api_get(path: str, timeout: float = 10.0, **headers):
     req = urllib.request.Request(API + path, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "application/json",
+        "Accept": "application/json", **headers,
     })
+    asked = time.time()
     with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as r:
+        if not r.headers.get("Age"):            # ответ из кеша несёт старое время
+            trust_shop(r.headers.get("Date"), asked, time.time())
         return json.loads(r.read().decode("utf-8"))
 
 
-def try_api_get(path: str):
+def try_api_get(path: str, **headers):
     try:
-        return api_get(path)
+        return api_get(path, **headers)
     except Exception:
         return None
 
@@ -54,7 +59,7 @@ def _items(j) -> list:
 
 
 def working_hours() -> dict | None:
-    j = try_api_get("/api/working-hours")
+    j = try_api_get("/api/working-hours", **{"Accept-Language": "ru"})     # язык объявления
     data = j.get("data") if isinstance(j, dict) else None
     return data if isinstance(data, dict) else None
 

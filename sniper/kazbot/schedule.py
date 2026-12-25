@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import html
+import re
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 # Астана = UTC+5, без перехода на летнее время.
 ALMATY = timezone(timedelta(hours=5))
@@ -10,8 +13,35 @@ ALMATY = timezone(timedelta(hours=5))
 WEEKDAYS = ["понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье"]
 
 
+_shift = timedelta(0)       # на сколько часы магазина впереди часов компьютера
+
+
 def now_almaty() -> datetime:
-    return datetime.now(ALMATY)
+    """Время в Астане по часам магазина. Пока сайт не ответил, по часам компьютера."""
+    return datetime.now(ALMATY) + _shift
+
+
+def from_computer(seconds: float) -> datetime:
+    """Момент по часам компьютера (так сроки входа хранит Chrome) -> время в Астане."""
+    return datetime.fromtimestamp(seconds, ALMATY) + _shift
+
+
+def trust_shop(date: str | None, asked: float, answered: float):
+    """Сверяет часы с заголовком Date из ответа сайта. asked, answered: время компьютера."""
+    global _shift
+    try:
+        there = parsedate_to_datetime(date or "").timestamp() + 0.5     # в заголовке целые секунды
+    except (TypeError, ValueError):
+        return
+    new = timedelta(seconds=there - (asked + answered) / 2)
+    # Медленный ответ даёт неточный замер, из-за него часы не трогаем.
+    if abs((new - _shift).total_seconds()) > max(2, (answered - asked) / 2 + 1):
+        _shift = new
+
+
+def clock_error() -> int:
+    """На сколько секунд отстают часы компьютера. Меньше нуля: спешат."""
+    return round(_shift.total_seconds())
 
 
 def parse_at(at: str) -> tuple[int, int]:
@@ -71,7 +101,18 @@ def shop_start(now: datetime, hours: dict | None) -> tuple[datetime, str, str]:
         return now, "now", closed
     if kind == "now":
         return target, kind, closed
+    if notice(hours):                       # в объявлении бывают каникулы, часы о них не знают
+        return target, kind, (f"По обычным часам магазин откроется {_day(now, target)} в {target:%H:%M}. "
+                              "Начну сам, когда он заработает")
     return target, kind, f"Магазин откроется {_day(now, target)} в {target:%H:%M}, начну сам"
+
+
+def notice(hours: dict | None) -> str:
+    """Объявление закрытого магазина простым текстом."""
+    if not hours or hours.get("status"):
+        return ""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", str(hours.get("text") or "")))
+    return re.sub(r"\s+", " ", text).strip()[:400]
 
 
 def describe_start(now: datetime, target: datetime, kind: str) -> str:

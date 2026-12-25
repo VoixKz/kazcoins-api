@@ -96,6 +96,8 @@ def notify(title: str, message: str):
         if sys.platform == "darwin":
             cmd = ["osascript", "-e", _mac_script(title, message)]
         elif sys.platform.startswith("win"):
+            import winsound
+            winsound.MessageBeep(0x30)           # слышно, даже если уведомления Windows выключены
             code = base64.b64encode(_win_script(title, message).encode("utf-16-le")).decode()
             cmd = ["powershell", "-NoProfile", "-EncodedCommand", code]
         else:
@@ -104,6 +106,77 @@ def notify(title: str, message: str):
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         pass
+
+
+# ------------------------------------------------------------ окно Chrome
+
+def raise_browser():
+    """Поднимает окно Chrome, которое открыл бот, над остальными. Нужно только на Windows:
+    там Chrome, запущенный программой, сам лишь мигает на панели задач."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        for hwnd in _browser_windows():
+            _lift(hwnd)
+    except Exception as e:
+        log("не удалось поднять окно Chrome:", type(e).__name__, e)
+
+
+def _browser_windows() -> list[int]:
+    """Видимые окна Chrome или Edge, которые запустил этот процесс."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t),
+                    ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD), ("priority", w.LONG),
+                    ("flags", w.DWORD), ("exe", w.WCHAR * 260)]
+    kernel, user = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+    kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+    for fn in (kernel.Process32FirstW, kernel.Process32NextW):
+        fn.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    parents, entry = {}, Entry()
+    entry.size = ctypes.sizeof(Entry)
+    snap = kernel.CreateToolhelp32Snapshot(2, 0)
+    more = kernel.Process32FirstW(snap, ctypes.byref(entry))
+    while more:
+        parents[entry.pid] = entry.parent
+        more = kernel.Process32NextW(snap, ctypes.byref(entry))
+    kernel.CloseHandle(snap)
+
+    def ours(pid: int) -> bool:
+        for _ in range(8):
+            if pid == os.getpid():
+                return True
+            pid = parents.get(pid, 0)
+        return False
+
+    out: list[int] = []
+
+    @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def look(hwnd, _):
+        kind, pid = ctypes.create_unicode_buffer(64), w.DWORD()
+        user.GetClassNameW(w.HWND(hwnd), kind, 64)
+        user.GetWindowThreadProcessId(w.HWND(hwnd), ctypes.byref(pid))
+        if user.IsWindowVisible(w.HWND(hwnd)) and kind.value == "Chrome_WidgetWin_1" \
+                and user.GetWindowTextLengthW(w.HWND(hwnd)) and ours(pid.value):
+            out.append(hwnd)
+        return True
+    user.EnumWindows(look, 0)
+    return out
+
+
+def _lift(hwnd: int):
+    """Поверх остальных окно можно поднять всегда, а передать ему клавиатуру Windows может и не дать."""
+    import ctypes
+    from ctypes import wintypes as w
+    user, h = ctypes.WinDLL("user32"), w.HWND(hwnd)
+    if user.IsIconic(h):
+        user.ShowWindow(h, 9)
+    for place in (-1, -2):                   # над всеми окнами и сразу обратно в обычные
+        user.SetWindowPos(h, w.HWND(place), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+    user.SetForegroundWindow(h)
 
 
 # ------------------------------------------------------------ сон

@@ -12,6 +12,7 @@ from kazbot.plan import ORDERS
 from kazbot.selection import Filter
 
 
+FORMAT = 2                          # вид файла настроек
 MOST_PIECES = 50                    # больше штук одной монеты просить нельзя
 
 
@@ -33,7 +34,7 @@ class Settings:
     keep_on: bool = True            # после оплаты искать дальше
     timer: int = 0                  # остановиться через столько минут после запуска, 0 = без таймера
     interval_ms: int = 1200
-    after_first_minutes: int = 5
+    after_first_minutes: int = 0    # сколько ещё искать после первой монеты, 0 = сразу к оплате
     preflight_sec: int = 180
     skip_preflight: bool = False
     profile: str = ""               # пусто = ~/kazcoins-profile
@@ -61,7 +62,7 @@ class Settings:
         if not _within(self.budget, 0, 10**9):
             out["budget"] = "Укажите сумму или оставьте пустым"
         for name, lo, hi in (("max_age_days", 0, 20000), ("top", 1, 50), ("interval_ms", 1000, 60000),
-                             ("after_first_minutes", 1, 14), ("timer", 0, 1440),
+                             ("after_first_minutes", 0, 14), ("timer", 0, 1440),
                              ("preflight_sec", 0, 1800)):
             if not _within(getattr(self, name), lo, hi) and not (name == "top" and self.mode == "pick"):
                 out[name] = f"От {lo} до {hi}"
@@ -142,13 +143,11 @@ def from_dict(d) -> Settings:
 
 
 BUILTIN = {
-    "Максимум монет": Settings(mode="any", order="count", top=50, qty="max", branch_mode="many",
-                               after_first_minutes=7),
-    "Максимум одним заказом": Settings(mode="any", order="count", top=50, qty="max", branch_mode="best",
-                                       after_first_minutes=7),
+    "Максимум монет": Settings(mode="any", order="count", top=50, qty="max", branch_mode="many"),
+    "Максимум одним заказом": Settings(mode="any", order="count", top=50, qty="max", branch_mode="best"),
     "Редкие по тиражу": Settings(mode="mintage", order="mintage", top=50, qty="max", branch_mode="best"),
     "Новый выпуск": Settings(max_age_days=0, top=50, qty="max", branch_mode="best"),
-    "По одной каждой": Settings(mode="any", top=50, branch_mode="best", after_first_minutes=7),
+    "По одной каждой": Settings(mode="any", top=50, branch_mode="best"),
     "На сумму": Settings(mode="any", order="cheap", top=50, qty="max", budget=500_000, branch_mode="best"),
     "5 свежих": Settings(),
     "До лимита": Settings(qty="max"),
@@ -177,13 +176,20 @@ class Store:
     def _read(self) -> dict:
         try:
             d = json.loads(self.path.read_text(encoding="utf-8"))
-            return d if isinstance(d, dict) else {}
         except (OSError, ValueError):
             return {}
+        if not isinstance(d, dict):
+            return {}
+        if d.get("v") != FORMAT:
+            own = d.get("presets")
+            for old in [d.get("last"), *(own.values() if isinstance(own, dict) else ())]:
+                if isinstance(old, dict) and old.get("after_first_minutes") in (5, 7):
+                    old["after_first_minutes"] = 0      # столько стояло само, человек этого не выбирал
+        return d
 
     def _write(self, d: dict):
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps({**d, "v": FORMAT}, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.path)
 
     def load(self) -> Settings:

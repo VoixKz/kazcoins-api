@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from nicegui import app, run, ui
 from kazbot import VERSION
 from kazbot.osutil import find_browser, home
 from kazbot.plan import city
+from kazbot.schedule import clock_error
 
 from . import report, view
 from .botproc import OVER, BotError, BotProc
@@ -212,6 +214,8 @@ class View:
         ui.html('<h2 class="part">Когда работать</h2>', sanitize=False)
         ui.label("В любое время, пока магазин открыт. Запускать можно заранее или посреди дня")
         self.plan = ui.label().classes("hint q-mt-xs")
+        ui.label("Под одним входом запускайте бота только на одном компьютере: корзина у вас одна на всех") \
+            .classes("hint q-mt-xs")
         self._add(ui.checkbox("После оплаты искать дальше").bind_value(self.p.s, "keep_on")
                   .props("dense").classes("q-mt-sm"))
 
@@ -228,8 +232,8 @@ class View:
                     self._add(n, "timer")
                     ui.label("Идёт с нажатия «Запустить», даже если магазин ещё закрыт. Бот остановится, "
                              "когда всё куплено или время вышло").classes("hint")
-                self._number("После первой монеты искать, мин", "after_first_minutes",
-                             "На оплату около 15 минут с первой монеты")
+                self._number("После первой монеты искать ещё, мин", "after_first_minutes",
+                             "0: взять всё, что есть сейчас, и сразу открыть корзину. На оплату около 15 минут")
                 self._number("Проверять каталог каждые, мс", "interval_ms", "Не меньше 1000")
                 self._number("Проверка перед стартом, сек", "preflight_sec")
                 self._add(ui.checkbox("Не делать проверку").bind_value(s, "skip_preflight").props("dense"))
@@ -262,6 +266,7 @@ class View:
                 self.headline = ui.label().classes("headline")
                 self.explain = ui.label().classes("explain")
                 self.trouble = ui.label().classes("trouble")
+                self.notice = ui.label().classes("notice")
                 self.checks = ui.element("div").classes("checks")
 
     def _log(self):
@@ -314,8 +319,13 @@ class View:
         trouble = (st or {}).get("problem") or p.cat.problem
         if not p.chrome:
             trouble = "Не найден Google Chrome. Установите его и откройте программу снова"
+        trouble = trouble or view.login_ends_early(st, hours=p.cat.hours) or \
+            view.clock_text(clock_error() or (st or {}).get("clock") or 0, sys.platform.startswith("win"))
         self.trouble.set_text(trouble)
         self.trouble.set_visibility(bool(trouble))
+        text = view.announcement(st, p.cat.hours)
+        self.notice.set_text(text)
+        self.notice.set_visibility(bool(text))
         self._draw_checks(st)
         self._draw_basket(st)
         p.cat.limits.update({int(i): n for i, n in ((st or {}).get("limits") or {}).items()})
@@ -333,10 +343,16 @@ class View:
 
         busy, paying = p.busy, bool(st and st["stage"] == "checkout")
         go_on = paying and st["can_go_on"]
+        alive = bool(st) and st["stage"] not in OVER
+        logged = alive and bool(st["login"])
+        can_enter = not busy or alive and not p.pending and st["stage"] in ("login", "waiting", "searching") \
+            and not view.has_cart(st)
+        if self._changed("enter", (logged, can_enter)):
+            self.enter.set_text("Войти заново" if logged else "Войти")
+            self.enter.set_enabled(can_enter)
         if self._changed("busy", (busy, paying, go_on)):
             for c in self.controls:
                 c.set_enabled(not busy)
-            self.enter.set_enabled(not busy)
             self.test.set_enabled(not busy)
             self.shell.classes(add="locked" if busy else "", remove="" if busy else "locked")
             self.go.set_text("Искать дальше" if go_on else "Оплатите в Chrome" if paying else
@@ -374,11 +390,10 @@ class View:
         site = self.p.cat.site
         if st and st["busy"]:
             site = "site_down" if st["problem"] else "ok"
-        login = st["login"] if st and st["stage"] not in OVER else None
         items = [("Chrome установлен" if self.p.chrome else "Chrome не найден", self.p.chrome),
                  ({"ok": "Сайт отвечает", "unknown": "Проверяю сайт"}.get(site, "Сайт не отвечает"),
                   {"ok": True, "unknown": None}.get(site, False)),
-                 ({True: "Вход выполнен", False: "Нет входа", None: "Вход не проверен"}[login], login)]
+                 view.login_text(st if st and st["stage"] not in OVER else None)]
         if not self._changed("checks", items):
             return
         self.checks.clear()
@@ -601,7 +616,7 @@ class View:
             self.p.pending = False
 
     async def _login(self):
-        await self._command(self.p.bot.login, replace(self.p.s))
+        await self._command(self.p.bot.login, replace(self.p.s), launch=not self.p.busy)
 
     async def _go(self):
         st = self.p.bot.last

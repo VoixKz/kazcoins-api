@@ -33,6 +33,7 @@ COIN = {"id": 1, "name": "X", "qty": 1, "branch": "Astana"}
     (state(start_at=at(hours=1)), "1:00:00", "wait"),
     (state(start_at=at(seconds=42)), "00:42", "wait"),
     (state(stage="searching", start_at=at(minutes=-1)), "09:00", "search"),
+    (state(stage="adding", start_at=at(hours=9)), "09:00", "search"),
     (state(stage="searching", start_at=at(minutes=-1), added=[COIN], cart_until=at(minutes=14)), "14:00", "cart"),
     (state(stage="checkout", added=[COIN], cart_until=at(minutes=-1)), "00:00", "cart"),
     (state(stage="stopped", busy=False), "09:00", "idle"),
@@ -184,3 +185,34 @@ def test_window_fits_the_screen(area, dpi, size, at):
     p = place(area, dpi)
     assert ((p["width"], p["height"]), (p["x"], p["y"])) == (size, at)
     assert p["min_size"][0] <= size[0] and p["min_size"][1] <= size[1]
+
+
+def test_login_text():
+    assert view.login_text(None) == ("Вход не проверен", None)
+    assert view.login_text(state(login=False)) == ("Нет входа", False)
+    assert view.login_text(state(login_until=at(minutes=47))) == ("Вход выполнен, действует до 09:47", True)
+
+
+def test_login_that_ends_before_the_opening():
+    st = state(start_at=at(hours=1), login_until=at(minutes=40))
+    assert view.login_ends_early(st, NOW) == ("Сайт держит вход один час, этот закончится в 09:40. Войдите заново "
+                                              "минут за десять до открытия, в 09:50")
+    closed = {"status": False, "start_time": "10:00:00", "close_time": "13:00:00"}
+    assert "09:40" in view.login_ends_early(state(busy=False, stage="ready", login_until=at(minutes=40)), NOW, closed)
+    for fine in (None, state(login=False), state(start_at=at(minutes=5), login_until=at(minutes=50)),
+                 state(stage="searching", start_at=at(minutes=-1), login_until=at(minutes=5))):
+        assert view.login_ends_early(fine, NOW) == ""
+
+
+@pytest.mark.parametrize("late, words", [(3600, "отстают на 1 ч."), (-5400, "спешат на 1 ч 30 мин."), (20, "")])
+def test_clock_text(late, words):
+    text = view.clock_text(late, windows=True)
+    assert words in text and bool(text) == bool(words)
+    assert not text or "(UTC+05:00) Астана" in text
+
+
+def test_announcement():
+    hours = {"status": False, "text": "<b>Закрыто до 6 января</b>"}
+    assert view.announcement(None, hours) == "Объявление магазина: Закрыто до 6 января"
+    assert view.announcement(state(notice="Каникулы"), hours) == "Объявление магазина: Каникулы"
+    assert view.announcement(None, {"status": True, "text": "x"}) == ""

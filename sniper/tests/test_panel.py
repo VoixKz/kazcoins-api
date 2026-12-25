@@ -1,6 +1,7 @@
 """Пульт целиком: окно, бот и учебный магазин."""
 
 import json
+import os
 
 import pytest
 from playwright.sync_api import expect
@@ -39,7 +40,7 @@ def test_launch_to_cart_and_reopen(shop, panel, page):
     button(page, "Запустить").click()
     expect(page.get_by_text("Монеты в корзине")).to_be_visible(timeout=30000)
     assert sorted(c["coin"] for c in shop.cart) == [901, 902]
-    expect(page.get_by_text("Вход выполнен", exact=True)).to_be_visible()
+    expect(page.get_by_text("Вход выполнен, действует до")).to_be_visible()
     expect(page.get_by_text("примерно осталось на оплату")).to_be_visible()
     expect(button(page, "Показать корзину")).to_be_enabled()
     expect(page.get_by_label("Разных монет")).to_be_disabled()
@@ -55,6 +56,8 @@ def test_launch_to_cart_and_reopen(shop, panel, page):
 
 
 def test_checkout_before_search_ends(shop, panel, page):
+    (panel.home / "settings.json").write_text(json.dumps(
+        {"last": {"profile": panel.profile, "top": 2, "keep_on": False, "after_first_minutes": 10}}), encoding="utf-8")
     shop.add_coin(901, "2026-10-01", ["Astana branch"], name="ALPHA")
     panel.start()
     page.goto(panel.url)
@@ -132,7 +135,7 @@ def test_whole_day_while_the_shop_is_open(shop, panel, page):
     button(page, "Перейти к оплате").click(timeout=30000)
     expect(button(page, "Искать дальше")).to_be_enabled(timeout=15000)
     expect(page.get_by_text("после оплаты буду искать дальше до 23:59")).to_be_visible()
-    shop.cart.clear()                                         # заказ оформлен, корзина пустая
+    shop.pay = True                                           # человек оформил заказ, корзина пустая
     expect(page.get_by_text("Ищу дальше до 23:59")).to_be_visible(timeout=15000)
     expect(page.get_by_text("Раньше за этот запуск")).to_be_visible()
     shop.add_coin(902, "2026-10-02", name="BETA")
@@ -251,3 +254,22 @@ def test_own_branch_and_timer(shop, panel, page):
     shop.coins[0]["quantity"] = 5
     expect(page.get_by_text("примерно осталось на оплату")).to_be_visible(timeout=30000)
     assert [(c["coin"], c["branch"]) for c in shop.cart] == [(901, "Pavlodar branch")]
+
+
+def test_captcha_fresh_login_and_notice(shop, panel, page):
+    """Магазин закрыт: видно объявление и до скольки действует вход. Открылся: бот зовёт поставить галочку."""
+    shop.add_coin(901, name="ALPHA").add_mode = "captcha"
+    shop.open, shop.notice = False, "<p>Магазин не работает с 28 декабря</p>"
+    panel.start()
+    page.goto(panel.url)
+    expect(page.get_by_text("Объявление магазина: Магазин не работает с 28 декабря")).to_be_visible(timeout=15000)
+    button(page, "Запустить").click()
+    expect(button(page, "Войти заново")).to_be_enabled(timeout=30000)
+    shop.open = True
+    expect(page.get_by_text("Нужна ваша помощь", exact=True)).to_be_visible(timeout=40000)
+    expect(page.get_by_text("Без неё сайт не положит монету в корзину")).to_be_visible()
+    if shots := os.environ.get("KAZCOINS_SHOTS"):
+        page.screenshot(path=f"{shots}/captcha.png")
+    button(page, "Остановить").click()
+    expect(page.get_by_text("Остановлено", exact=True).first).to_be_visible(timeout=15000)
+    assert shop.cart == []

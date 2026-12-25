@@ -78,9 +78,10 @@ class BotProc:
     # ------------------------------------------------------------ команды
 
     def login(self, s: Settings):
-        """Открывает Chrome, чтобы человек вошёл заранее."""
+        """Открывает в Chrome страницу входа. Сохранённый вход не годится: сайт держит его один час."""
         with self._lock:
-            self._ensure(s)
+            if not self._ensure(s).send("login"):
+                raise BotError("Бот не отвечает. Попробуйте ещё раз")
 
     def start(self, s: Settings):
         with self._lock:

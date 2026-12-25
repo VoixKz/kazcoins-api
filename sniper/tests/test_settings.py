@@ -13,7 +13,7 @@ def parsed(**kw):
 
 @pytest.mark.parametrize("kw, expect", [
     ({}, dict(rare_only=True, max_age_days=4000, top=5, qty="1", interval_ms=1200,
-              shop_hours=True, keep_on=True, after_first_minutes=5, preflight_sec=180, branch=None,
+              shop_hours=True, keep_on=True, after_first_minutes=0, preflight_sec=180, branch=None,
               branch_mode="one", order="new", budget=0, max_circulation=0, watch=[], watch_id=None, no_wait=False, skip_preflight=False)),
     (dict(mode="name", watch="FIFA, World Cup ,-x"), dict(rare_only=False, watch=["FIFA", "World Cup", "-x"])),
     (dict(mode="id", watch_id=742), dict(rare_only=False, watch_id=742)),
@@ -127,3 +127,14 @@ def test_command_line_works_while_the_shop_is_open(args, shop, at, minutes):
     """Без времени: пока магазин открыт. Указали время: по нему."""
     a = sniper.parse_args(args)
     assert (a.shop_hours, a.at, a.max_minutes) == (shop, at, minutes)
+
+
+def test_old_wait_after_the_first_coin_is_dropped(tmp_path):
+    """Пять и семь минут стояли сами, и корзина столько ждала оплаты. Своё число человека остаётся."""
+    (tmp_path / "settings.json").write_text(
+        '{"last": {"after_first_minutes": 5, "top": 3}, "presets": {"A": {"after_first_minutes": 9}}}', encoding="utf-8")
+    store = Store(tmp_path)
+    assert (store.load().after_first_minutes, store.load().top) == (0, 3)
+    assert store.presets()["A"].after_first_minutes == 9
+    store.save(Settings(after_first_minutes=5))
+    assert store.load().after_first_minutes == 5

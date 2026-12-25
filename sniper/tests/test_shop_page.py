@@ -25,6 +25,7 @@ def add(browser, shop, monkeypatch):
     def run(coin, want_max=False, branch=None, **kw):
         return add_to_cart(page, coin, want_max, branch,
                            page.wait_for_timeout, page.wait_for_timeout, cart, **kw)
+    run.page, run.cart = page, cart
     yield run
     ctx.close()
 
@@ -40,16 +41,19 @@ def test_added(shop, add, mode):
     shop.add_coin(1, branches=["Astana branch", "Almaty branch"]).add_mode = mode
     r = add(shop.coins[0])
     assert (r.status, r.qty, r.branch) == ("added", 1, "Astana branch")
-    assert shop.cart == [{"coin": 1, "branch": "Astana branch", "count": 1}]
+    assert [(c["coin"], c["branch"], c["count"]) for c in shop.cart] == [(1, "Astana branch", 1)]
 
 
 @pytest.mark.parametrize("mode, status, word", [
     ("error", "retry", "Server error"),
     ("limit", "never", "лимит"),
     ("login", "login", "войти"),
-    ("silent", "unsure", "проверьте корзину"),
+    ("silent", "retry", "не отправил запрос"),
+    ("captcha_bad", "retry", "капча"),
 ])
-def test_not_added(shop, add, mode, status, word):
+def test_not_added(shop, add, monkeypatch, mode, status, word):
+    monkeypatch.setattr(shop_page, "SEND_WAIT_S", 1, raising=False)
+    monkeypatch.setattr(shop_page, "CAPTCHA_WAIT_S", 1)
     shop.add_coin(1).add_mode = mode
     r = add(shop.coins[0])
     assert r.status == status and word in r.reason
@@ -148,3 +152,71 @@ def test_quantity_is_what_the_page_really_sent(shop, add, monkeypatch):
     shop.add_coin(1)
     monkeypatch.setattr(CartWatch, "_sent_count", staticmethod(lambda req: 1))
     assert add(shop.coins[0], want_max=True).qty == 1
+
+
+def tick(page):
+    """Человек ставит галочку «Я не робот»."""
+    page.frame_locator("iframe[src*='size=normal']").locator("#recaptcha-anchor").click()
+
+
+def test_badge_in_the_corner_is_not_a_captcha(shop, add):
+    shop.add_coin(1)
+    add.page.goto(shop.url + "/en/catalog/1")
+    assert add.page.locator("iframe[src*='size=invisible']").is_visible()
+    assert not shop_page.captcha_visible(add.page)
+
+
+def test_waits_for_the_person_to_pass_captcha(shop, add):
+    """Сайт отказал и показал галочку. Бот зовёт человека, не уводит страницу и ждёт дольше обычного."""
+    shop.add_coin(1).add_mode = "captcha"
+    calls, page = [], add.page
+
+    def on_captcha(on):
+        calls.append(on)
+        if on:
+            page.evaluate("setTimeout(() => document.querySelector('iframe[src*=normal]').contentDocument"
+                          ".querySelector('#recaptcha-anchor').click(), 3000)")
+    r = add(shop.coins[0], on_captcha=on_captcha)
+    assert r.status == "added" and calls == [True, False]
+    assert shop.count("GET /en/catalog/1") == 1 and shop.count("POST /api/cart/add/1") == 2
+
+
+def test_nobody_passed_captcha(shop, add, monkeypatch):
+    monkeypatch.setattr(shop_page, "CAPTCHA_WAIT_S", 1)
+    shop.add_coin(1).add_mode = "captcha"
+    r = add(shop.coins[0])
+    assert r.status == "retry" and r.reason == "капча не пройдена" and shop.cart == []
+
+
+def test_captcha_rejected_by_the_shop(shop, add):
+    shop.add_coin(1).add_mode = "captcha_bad"
+    r = add(shop.coins[0], on_captcha=lambda on: on and tick(add.page))
+    assert r.status == "retry" and "не принял капчу" in r.reason
+
+
+def test_site_renews_login_by_itself(shop, add):
+    """Вход перестал действовать посреди добавления: сайт продлевает его и повторяет запрос сам."""
+    shop.add_coin(1).renews = True
+    shop.session = 7
+    assert add(shop.coins[0]).status == "added"
+    assert [c["coin"] for c in shop.cart] == [1] and add.cart.authorized
+
+
+def test_no_answer_means_check_the_cart(shop, add):
+    shop.add_coin(1).add_mode = "slow"
+    r = add(shop.coins[0])
+    shop.answers.set()
+    assert r.status == "unsure" and "проверьте корзину" in r.reason
+
+
+def test_cart_watch_sees_that_the_cart_became_empty(shop, add):
+    shop.add_coin(1)
+    assert add(shop.coins[0]).status == "added"
+    add.page.goto(shop.url + "/en/cart")
+    add.page.wait_for_timeout(500)
+    add.cart.refresh()
+    assert add.cart.count == 1 and add.cart.reserved_until and not add.cart.emptied
+    shop.cart.clear()
+    add.page.wait_for_timeout(700)
+    add.cart.refresh()
+    assert add.cart.count == 0 and add.cart.emptied

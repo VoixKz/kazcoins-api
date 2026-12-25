@@ -1,8 +1,12 @@
-from datetime import datetime
+import time
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 import pytest
 
-from kazbot.schedule import ALMATY, describe_start, minutes_between, next_start, shop_start
+from kazbot import schedule
+from kazbot.schedule import (ALMATY, describe_start, from_computer, minutes_between, next_start, now_almaty,
+                             shop_start)
 
 
 def at(day, h, m=0):
@@ -51,3 +55,39 @@ def test_minutes_between():
 def test_bad_time(bad):
     with pytest.raises(ValueError):
         next_start(at(22, 9), bad, 180)
+
+
+HOLIDAYS = {"status": False, "start_time": "10:00:00", "close_time": "13:00:00",
+            "text": "<p><strong>Уважаемые покупатели!</strong></p><p>Магазин&nbsp;закрыт с 28 декабря.</p>"}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    monkeypatch.setattr(schedule, "_shift", timedelta(0))
+    return lambda late, slow=0.2: schedule.trust_shop(
+        format_datetime(datetime.now(timezone.utc) + timedelta(seconds=late), usegmt=True), time.time() - slow, time.time())
+
+
+def test_time_comes_from_the_shop(clock):
+    """На новом компьютере стоял старый часовой пояс: в 10:02 бот показывал 09:02."""
+    clock(3600)
+    assert abs((now_almaty() - datetime.now(ALMATY)).total_seconds() - 3600) < 2
+    assert abs(schedule.clock_error() - 3600) <= 2
+    assert abs((from_computer(time.time()) - now_almaty()).total_seconds()) < 1
+    clock(0)
+    assert abs(schedule.clock_error()) <= 1
+
+
+def test_small_or_uncertain_difference_is_ignored(clock):
+    clock(1)
+    clock(0, slow=12)                               # сайт отвечал 12 секунд, замер неточный
+    for bad in (None, "", "вчера"):
+        schedule.trust_shop(bad, 0, 0)
+    assert schedule.clock_error() == 0
+
+
+def test_announcement_of_a_closed_shop():
+    assert schedule.notice(HOLIDAYS) == "Уважаемые покупатели! Магазин закрыт с 28 декабря."
+    assert schedule.notice({**HOLIDAYS, "status": True}) == schedule.notice(None) == ""
+    now = datetime(2026, 12, 25, 18, 0, tzinfo=ALMATY)
+    assert shop_start(now, HOLIDAYS)[2].startswith("По обычным часам магазин откроется в понедельник в 10:00")

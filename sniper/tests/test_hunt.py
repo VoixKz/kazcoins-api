@@ -106,7 +106,7 @@ def test_gives_up_after_three_tries(kit, shop):
 
 
 def test_unsure_is_not_repeated_and_keeps_chrome(kit, shop):
-    shop.add_coin(1).add_mode = "silent"
+    shop.add_coin(1).add_mode = "slow"
     kit.later(25, "stop")                    # при ошибке бот повторял бы попытки без конца
     kit.login().run("--after-first-minutes", "0.02")
     assert kit.state.get("unsure") is True and kit.paid is True
@@ -442,6 +442,12 @@ def day(kit, *args):
         kit.login().h.run(sniper.parse_args([*SHOP, "--keep-on", *args]))
 
 
+def order(kit):
+    """Человек оформляет заказ на странице корзины."""
+    tab = next(p for p in kit.h.ctx.pages if p.url.endswith("/en/cart"))
+    tab.evaluate("fetch('/api/order', {method: 'POST', body: '{}'})")
+
+
 def close_chrome(kit):
     for p in kit.h.ctx.pages:
         p.close()
@@ -467,7 +473,7 @@ def test_goes_on_after_payment(kit, shop, how):
     def pay():
         seen["first"] = kit.state.snapshot()
         shop.add_coin(2)
-        shop.cart.clear() if how == "paid" else kit.h.commands.put(("go_on", []))
+        order(kit) if how == "paid" else kit.h.commands.put(("go_on", []))
 
     def second():
         seen["second"] = kit.state.snapshot()
@@ -495,7 +501,7 @@ def test_next_order_keeps_the_one_branch(kit, shop, mode, expect, minutes):
 
     def pay():
         shop.add_coin(2, branches={"Almaty": 5}).add_coin(3, branches={"Astana": 5})
-        shop.cart.clear()
+        order(kit)
 
     def second():
         seen["added"] = sorted(c["id"] for c in kit.state.get("added"))
@@ -528,6 +534,7 @@ def test_payment_tab_is_never_taken_over(kit, shop):
 def test_goes_on_when_the_reserve_is_over(kit, shop, monkeypatch):
     shop.add_coin(1)
     monkeypatch.setattr(hunt_mod, "RESERVE", timedelta(minutes=-2))
+    monkeypatch.setattr(shop_page, "RESERVE", timedelta(minutes=-2))
     on_hold(kit, [(lambda: kit.state.get("stage") == "searching" and bool(kit.h.done), lambda: close_chrome(kit))])
     day(kit, "--top", "5", "--after-first-minutes", "0.03")
     assert len(shop.cart) == 1
@@ -561,3 +568,177 @@ def test_failed_coin_is_tried_again_later(kit, shop, monkeypatch):
     kit.later(25, "stop")
     kit.login().run("--top", "1")
     assert cart(shop) == [(1, "Astana branch")] and not kit.h.failed
+
+
+# ------------------------------------------------------------ жалобы от 23 и 25 декабря
+
+def test_goes_straight_to_the_cart_when_nothing_else_is_there(kit, shop):
+    """Время на оплату идёт, поэтому без лишнего ожидания: взял, что есть, и открыл корзину."""
+    shop.add_coin(1).add_coin(2, quantity=0)
+    t = time.time()
+    kit.login().run("--top", "5")
+    assert cart(shop) == [(1, "Astana branch")] and kit.paid is True
+    assert time.time() - t < 12
+
+
+@pytest.fixture
+def said(monkeypatch):
+    """Уведомления, которые увидел человек."""
+    texts = []
+    monkeypatch.setattr(hunt_mod, "notify", lambda title, text: texts.append(f"{title}. {text}"))
+    return texts
+
+
+def test_cart_cleaned_by_the_site_is_filled_again(kit, shop, said):
+    """Сайт сам убрал монеты: заказа не было. Бот говорит об этом и кладёт их снова."""
+    shop.add_coin(1)
+    stage, seen = lambda: kit.state.get("stage"), {}
+
+    def after():
+        seen.update(kit.state.snapshot())
+        close_chrome(kit)
+    on_hold(kit, [(lambda: stage() == "checkout" and bool(kit.h.cart.count), shop.cart.clear),
+                  (lambda: kit.h.lost == 1 and stage() == "checkout", after)])
+    day(kit)
+    assert cart(shop) == [(1, "Astana branch")] and shop.count("POST /api/cart/add/1") == 2
+    assert [c["id"] for c in seen["added"]] == [1] and seen["done"] == []
+    assert any("Сайт сам убрал монеты из корзины. Кладу их снова" in x for x in said)
+
+
+def test_paid_order_is_not_taken_for_a_cleaned_cart(kit, shop):
+    shop.add_coin(1)
+    on_hold(kit, [(lambda: kit.state.get("stage") == "checkout" and bool(kit.h.cart.count), lambda: order(kit)),
+                  (lambda: kit.state.get("stage") == "searching" and bool(kit.h.done), lambda: close_chrome(kit))])
+    day(kit)
+    assert shop.count("POST /api/cart/add/1") == 1 and kit.h.lost == 0
+
+
+def test_captcha_calls_the_person_and_coin_gets_into_the_cart(kit, shop, said):
+    shop.add_coin(1).add_mode = "captcha"
+    click = lambda: kit.h.page.frame_locator("iframe[src*='size=normal']").locator("#recaptcha-anchor").click()
+    kit.on_pump(lambda: kit.state.get("captcha"), click)
+    kit.login().run()
+    assert cart(shop) == [(1, "Astana branch")] and kit.state.get("captcha") is False
+    assert f"kazcoins: нужна ваша помощь. {hunt_mod.CAPTCHA_TEXT}" in said
+    assert shop.count("GET /en/catalog/1") == 1
+
+
+def test_stop_button_works_while_captcha_is_on_screen(kit, shop):
+    shop.add_coin(1).add_mode = "captcha"
+    kit.on_pump(lambda: kit.state.get("captcha"), lambda: kit.h.commands.put(("stop", [])))
+    with pytest.raises(StopHunt):
+        kit.login().run()
+    assert shop.cart == [] and kit.state.get("captcha") is False
+
+
+def test_site_renewing_the_login_is_not_a_lost_login(kit, shop, said):
+    """Отказ 401 сайт исправляет сам. Раньше бот в этот момент говорил «Вход истёк» и уводил страницу."""
+    shop.add_coin(1).renews = True
+    shop.renew_s = 1.5
+    kit.login()
+    shop.session = 9
+    kit.run()
+    assert cart(shop) == [(1, "Astana branch")]
+    assert said and not any("Вход истёк" in x for x in said)
+
+
+def test_shows_until_when_the_login_works_and_warns_before_the_start(kit, shop, monkeypatch):
+    kit.h.ctx.add_cookies([{"name": "access_token", "value": "1", "url": shop.url, "expires": time.time() + 600}])
+    kit.h._login_checked = 0
+    assert kit.h.logged_in() and kit.state.get("login") is True
+    left = (kit.h.login_until - now_almaty()).total_seconds()
+    assert 590 < left <= 600 and kit.state.get("login_until") == kit.h.login_until.isoformat()
+    kit.h._preflight(5, True, sniper.parse_args(FAST))
+    assert "Вход закончится" in kit.state.get("problem")
+
+
+def test_fresh_login_by_request(kit, shop):
+    kit.login()
+    kit.h.commands.put(("login", []))
+
+    def enter():
+        kit.h.page.goto(shop.url + "/en/login?ok=1")
+        shop.add_coin(1)
+    kit.on_pump(lambda: kit.h.page.url.endswith("/en/login"), enter)
+    kit.run()
+    assert shop.session == 2 and cart(shop) == [(1, "Astana branch")]
+
+
+def test_says_why_nothing_is_taken(kit, shop):
+    shop.add_coin(1, quantity=0)
+    seen = []
+    kit.on_pump(lambda: "нет в наличии" in kit.state.get("message"),
+                lambda: (seen.append(kit.state.get("message")), kit.h.commands.put(("stop", []))))
+    kit.later(15, "stop")
+    with pytest.raises(StopHunt):
+        kit.login().run("--pick", "1:2")
+    assert seen == ["Отмеченных монет сейчас нет в наличии. Проверяю дальше"]
+
+
+def test_slow_answers_do_not_delay_the_first_look(kit, shop, monkeypatch):
+    """Анонсы и часы работы сайт может отдавать долго. Каталог их не ждёт."""
+    shop.add_coin(1)
+    slow = lambda answer: lambda: (time.sleep(4), answer)[1]
+    monkeypatch.setattr(hunt_mod.api, "soon_on_sale_ids", slow(set()))
+    kit.h.is_open = True
+    monkeypatch.setattr(kit.h, "_reset", lambda real=kit.h._reset: (real(), setattr(kit.h, "is_open", True)))
+    monkeypatch.setattr(hunt_mod.api, "working_hours", slow({"status": True, "close_time": "23:59:00"}))
+    t = time.time()
+    kit.on_pump(lambda: bool(kit.state.get("found")), lambda: t_found.append(time.time() - t))
+    t_found = []
+    kit.login().run()
+    assert t_found and t_found[0] < 3 and cart(shop) == [(1, "Astana branch")]
+
+
+def test_announcement_of_the_closed_shop(kit, shop):
+    shop.open, shop.notice = False, "<p><b>Магазин не работает с&nbsp;28 декабря.</b></p>"
+    kit.h._look_hours()
+    assert kit.state.get("notice") == "Магазин не работает с 28 декабря."
+    shop.open = True
+    kit.h._look_hours()
+    assert kit.state.get("notice") == ""
+
+
+def test_cart_cleaned_while_searching_for_more(kit, shop, said):
+    shop.add_coin(1)
+    kit.on_pump(lambda: kit.h.has_cart and bool(kit.h.cart.count), shop.cart.clear)
+    kit.on_pump(lambda: kit.h.lost == 1, lambda: shop.add_coin(2))
+    kit.on_pump(lambda: kit.h.has_cart and not shop.cart, lambda: kit.h.page.evaluate("fetch('/api/cart/v2')"))
+    kit.login().run("--top", "2", "--after-first-minutes", "10")
+    assert sorted(c["coin"] for c in shop.cart) == [1, 2] and shop.count("POST /api/cart/add/1") == 2
+    assert any("корзина опустела" in x for x in said)
+
+
+def test_lost_login_with_a_full_cart(kit, shop, said):
+    """Вход истёк, когда монета уже в корзине: зовём войти, лишних вкладок не открываем, потом показываем корзину."""
+    shop.add_coin(1)
+    stage, tabs = lambda: kit.state.get("stage"), []
+
+    def lose():
+        shop.session += 5
+        shop.cart.clear()
+
+    def enter():
+        tabs.append(len(kit.h.ctx.pages))
+        kit.h._look_again_at = 0
+        kit.login()
+
+    def after():
+        tabs.append(len(kit.h.ctx.pages))
+        close_chrome(kit)
+    on_hold(kit, [(lambda: stage() == "checkout" and bool(kit.h.cart.count), lose),
+                  (lambda: "Вход истёк" in kit.state.get("problem"), enter),
+                  (lambda: kit.h.lost == 1 and stage() == "checkout", after)])
+    day(kit)
+    assert cart(shop) == [(1, "Astana branch")] and max(tabs) <= 4
+    assert any("Вход истёк" in x for x in said)
+
+
+def test_collecting_is_limited_when_the_cart_waits_for_payment(kit, shop, monkeypatch):
+    """Монет много, а человек просил сразу к оплате: бот не тратит на сбор всё время корзины."""
+    monkeypatch.setattr(hunt_mod, "COLLECT_MIN", 0.05)
+    for i in range(1, 13):
+        shop.add_coin(i)
+    kit.login().run("--top", "12")
+    assert 1 <= len(shop.cart) < 12 and kit.paid is True
+    assert kit.state.get("search_until") is None

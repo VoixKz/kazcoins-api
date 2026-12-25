@@ -86,3 +86,31 @@ def test_own_window_opens_shows_the_catalogue_and_closes(shop, tmp_path):
         for x in psutil.process_iter():
             if x.pid not in before and x.name().lower() in ("kazcoins-sniper.exe", "pythonw.exe"):
                 x.kill()
+
+
+def test_chrome_is_raised_above_other_windows(pw):
+    """Галочку «Я не робот» ставит человек, поэтому Chrome бота должен оказаться перед ним."""
+    from kazbot import osutil
+    user32 = ctypes.WinDLL("user32")
+    user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
+    user32.GetAncestor.argtypes, user32.GetAncestor.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+
+    def on_top(hwnd) -> bool:
+        r = wintypes.RECT()
+        user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
+        point = wintypes.POINT((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        return user32.GetAncestor(user32.WindowFromPoint(point), 2) == hwnd
+    b, cover = pw.chromium.launch(channel="chrome", headless=False, args=["--no-proxy-server"]), None
+    try:
+        b.new_page().set_content("<title>KAZCOINS</title>")
+        hwnd = until(osutil._browser_windows, 20, "окно Chrome не нашлось")[0]
+        cover = subprocess.Popen([sys.executable, "-c", "import tkinter as t; r = t.Tk(); r.state('zoomed'); "
+                                  "r.attributes('-topmost', True); r.update(); r.attributes('-topmost', False); "
+                                  "r.mainloop()"])
+        until(lambda: not on_top(hwnd), 20, "чужое окно не закрыло Chrome")
+        osutil.raise_browser()
+        until(lambda: on_top(hwnd), 5, "Chrome остался под чужим окном")
+    finally:
+        if cover:
+            cover.kill()
+        b.close()
