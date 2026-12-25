@@ -389,7 +389,7 @@ class View:
     def _draw_checks(self, st):
         site = self.p.cat.site
         if st and st["busy"]:
-            site = "site_down" if st["problem"] else "ok"
+            site = "ok" if view.site_answers(st["problem"]) else "site_down"
         items = [("Chrome установлен" if self.p.chrome else "Chrome не найден", self.p.chrome),
                  ({"ok": "Сайт отвечает", "unknown": "Проверяю сайт"}.get(site, "Сайт не отвечает"),
                   {"ok": True, "unknown": None}.get(site, False)),

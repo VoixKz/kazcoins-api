@@ -193,6 +193,13 @@ def test_login_text():
     assert view.login_text(state(login_until=at(minutes=47))) == ("Вход выполнен, действует до 09:47", True)
 
 
+def test_trouble_with_login_is_not_a_silent_site():
+    from kazbot import hunt, shop_page
+    for fine in ("", hunt.LOGIN_TEXT, "Вход истёк. " + hunt.LOGIN_TEXT, hunt.CLEANED, "Сайт отвечает медленно, жду ответа"):
+        assert view.site_answers(fine)
+    assert not view.site_answers(shop_page.PAGE_FAILED) and not view.site_answers("Сайт магазина не отвечает")
+
+
 def test_login_that_ends_before_the_opening():
     st = state(start_at=at(hours=1), login_until=at(minutes=40))
     assert view.login_ends_early(st, NOW) == ("Сайт держит вход один час, этот закончится в 09:40. Войдите заново "

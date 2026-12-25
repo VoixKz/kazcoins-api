@@ -133,6 +133,11 @@ def login_text(st: dict | None) -> tuple[str, bool | None]:
     return "Вход выполнен" + (f", действует до {datetime.fromisoformat(until):%H:%M}" if until else ""), True
 
 
+def site_answers(problem: str) -> bool:
+    """Беда с входом или корзиной не значит, что сайт не отвечает."""
+    return not problem or problem.startswith(("Вход", "Войдите", "Сайт сам", "Сайт отвечает"))
+
+
 def login_ends_early(st: dict | None, now: datetime | None = None, hours: dict | None = None) -> str:
     """Магазин ещё закрыт, а вход к открытию закончится."""
     now = now or now_almaty()
