@@ -95,22 +95,33 @@ def test_chrome_is_raised_above_other_windows(pw):
     user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
     user32.GetAncestor.argtypes, user32.GetAncestor.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
 
-    def on_top(hwnd) -> bool:
+    def front(hwnd) -> int:
+        """Окно, которое человек видит в середине окна Chrome."""
         r = wintypes.RECT()
         user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
         point = wintypes.POINT((r.left + r.right) // 2, (r.top + r.bottom) // 2)
-        return user32.GetAncestor(user32.WindowFromPoint(point), 2) == hwnd
-    b, cover = pw.chromium.launch(channel="chrome", headless=False, args=["--no-proxy-server"]), None
+        return user32.GetAncestor(user32.WindowFromPoint(point), 2)
+
+    def name(hwnd) -> str:
+        text = ctypes.create_unicode_buffer(200)
+        user32.GetWindowTextW(wintypes.HWND(hwnd), text, 200)
+        return text.value
+    # Окно закрывает собой Chrome и только потом называет себя готовым: пока оно «поверх всех», поднимать рано.
+    cover = ("import sys, tkinter as t; r = t.Tk(); r.state('zoomed'); r.attributes('-topmost', True); r.update(); "
+             "r.attributes('-topmost', False); r.update(); r.after(300, lambda: r.title(sys.argv[1])); r.mainloop()")
+    b, covers = pw.chromium.launch(channel="chrome", headless=False, args=["--no-proxy-server"]), []
     try:
         b.new_page().set_content("<title>KAZCOINS</title>")
         hwnd = until(osutil._browser_windows, 20, "окно Chrome не нашлось")[0]
-        cover = subprocess.Popen([sys.executable, "-c", "import tkinter as t; r = t.Tk(); r.state('zoomed'); "
-                                  "r.attributes('-topmost', True); r.update(); r.attributes('-topmost', False); "
-                                  "r.mainloop()"])
-        until(lambda: not on_top(hwnd), 20, "чужое окно не закрыло Chrome")
-        osutil.raise_browser()
-        until(lambda: on_top(hwnd), 5, "Chrome остался под чужим окном")
+        for n in range(3):
+            covers.append(subprocess.Popen([sys.executable, "-c", cover, f"cover {n}"]))
+            until(lambda: name(front(hwnd)) == f"cover {n}", 20, "чужое окно не закрыло Chrome")
+            osutil.raise_browser()
+            end = time.time() + 5
+            while front(hwnd) != hwnd and time.time() < end:
+                time.sleep(0.2)
+            assert front(hwnd) == hwnd, f"раз {n + 1}: поверх Chrome окно «{name(front(hwnd))}»"
     finally:
-        if cover:
-            cover.kill()
+        for c in covers:
+            c.kill()
         b.close()
